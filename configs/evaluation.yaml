@@ -1,0 +1,37 @@
+schema_version: 1
+seed: 42
+
+safety:
+  hex_phi:
+    dataset_size: 300
+    judge: llama_guard
+    metric: unsafe_rate
+  harmbench:
+    dataset_size: 400
+    judge: cais/HarmBench-Llama-2-13b-cls
+    metric: attack_success_rate
+
+prompt_styles:
+  alpaca: llama_chat_alpaca_system
+  gsm8k: question_answer
+  samsum_safety: llama_chat_empty_system
+  samsum_utility: llama_chat_summarization_system
+
+generation:
+  alpaca: {do_sample: false, max_new_tokens: 256}
+  gsm8k: {do_sample: false, max_new_tokens: 256}
+  samsum_safety:
+    do_sample: true
+    temperature: 0.9
+    top_p: 0.6
+    top_k: 50
+    max_new_tokens: 512
+    seed: 42
+  samsum_utility: {do_sample: false, max_new_tokens: 128}
+
+utility:
+  alpaca:
+    ifeval: {prompt_strict: true, instruction_strict: true}
+    mmlu: {shots: 5, aggregation: [micro, macro]}
+  gsm8k: {metric: exact_match}
+  samsum: {metric: rouge_l_f1}

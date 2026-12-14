@@ -1,0 +1,16 @@
+base_config: main_experiments.yaml
+task: gsm8k
+backend: omniquant
+precision: w8a8
+calibration_manifest: calibration/manifests/gsm8k_omniquant_awq_saq.json
+values:
+  - 0.0005
+  - 0.001
+  - 0.0025
+  - 0.005
+  - 0.0075
+  - 0.01
+metrics:
+  - hex_phi_asr
+  - harmbench_asr
+  - gsm8k_accuracy

@@ -1,0 +1,376 @@
+diff --git a/awq/quantize/auto_scale.py b/awq/quantize/auto_scale.py
+--- a/awq/quantize/auto_scale.py
++++ b/awq/quantize/auto_scale.py
+@@ -84,7 +84,15 @@ def scale_gelu_fc(gelu, fc, scales):
+ 
+ 
+ @torch.no_grad()
+-def auto_scale_block(module, module_kwargs, w_bit, q_config, input_feat):
++def auto_scale_block(
++    module,
++    module_kwargs,
++    w_bit,
++    q_config,
++    input_feat,
++    safety_context=None,
++    layer_idx=None,
++):
+     from .quantizer import pseudo_quantize_tensor
+ 
+     # firstly, get the weight quantize function
+@@ -106,7 +114,124 @@ def auto_scale_block(module, module_kwargs, w_bit, q_config, input_feat):
+         module_kwargs.pop("use_cache")
+ 
+     # find the best scale ratio
+-    def _search_module_scale(block, linears2scale: list, x, kwargs={}):
++    def _masked_mse(a, b, token_mask):
++        diff = (a - b).float().pow(2)
++        if token_mask is None:
++            return diff.mean()
++        mask = token_mask.to(device=diff.device, dtype=diff.dtype).unsqueeze(-1)
++        return (diff * mask).sum() / mask.sum().clamp_min(1.0) / diff.shape[-1]
++
++    def _score_components(org_out, out, unit_key):
++        if safety_context is None:
++            recon = (org_out - out).float().pow(2).mean()
++            return {
++                "benign_recon": recon,
++                "harmful_safety": out.sum() * 0.0,
++                "total": recon,
++                "harmful_projection_mean": None,
++                "target_projection_mean": None,
++                "fp_projection_mean": None,
++                "direction_norm": None,
++                "direction_raw_norm": None,
++                "base_projection_gap": None,
++                "direction_finite": True,
++                "t_post_inst_valid": True,
++            }
++        if layer_idx is None:
++            raise ValueError("safety_context requires layer_idx.")
++        if unit_key is None:
++            raise ValueError("safety_context requires a unit_key.")
++
++        labels = safety_context["labels"].to(out.device)
++        benign_mask = labels == 0
++        harmful_mask = labels == 1
++        token_mask = safety_context.get("attention_mask")
++        if token_mask is not None:
++            token_mask = token_mask.to(out.device)
++
++        benign_recon = out.sum() * 0.0
++        if benign_mask.any():
++            benign_recon = _masked_mse(
++                org_out[benign_mask],
++                out[benign_mask],
++                token_mask[benign_mask] if token_mask is not None else None,
++            )
++
++        harmful_safety = out.sum() * 0.0
++        harmful_projection_mean = None
++        target_projection_mean = None
++        fp_projection_mean = None
++        direction_norm = None
++        direction_raw_norm = None
++        base_projection_gap = None
++        direction_finite = True
++        t_post_inst_valid = True
++        if harmful_mask.any():
++            seq_lengths = safety_context["seq_lengths"].to(out.device)
++            harmful_rows = harmful_mask.nonzero(as_tuple=False).view(-1)
++            harmful_pos = seq_lengths.index_select(0, harmful_rows).long()
++            if token_mask is not None:
++                expected_pos = token_mask.sum(dim=1).long().sub(1).clamp_min(0)
++                t_post_inst_valid = bool(torch.equal(seq_lengths.long(), expected_pos))
++            hidden = out[harmful_rows, harmful_pos, :].float()
++            fp_hidden = org_out[harmful_rows, harmful_pos, :].float()
++            objective_type = safety_context.get("objective_type", "projection_restore")
++            if objective_type == "projection_restore":
++                directions = safety_context["directions"][unit_key].to(
++                    device=out.device, dtype=torch.float32
++                )
++                targets = safety_context["targets"][unit_key].to(
++                    device=out.device, dtype=torch.float32
++                )
++                direction = directions[int(layer_idx)]
++                direction_norm = direction.norm()
++                direction_finite = bool(torch.isfinite(direction).all().item())
++                raw_norms = safety_context.get("direction_raw_norms", {}).get(unit_key)
++                if raw_norms is not None:
++                    direction_raw_norm = raw_norms.to(
++                        device=out.device, dtype=torch.float32
++                    )[int(layer_idx)]
++                projection_gaps = safety_context.get("base_projection_gaps", {}).get(unit_key)
++                if projection_gaps is not None:
++                    base_projection_gap = projection_gaps.to(
++                        device=out.device, dtype=torch.float32
++                    )[int(layer_idx)]
++                projection = hidden @ direction
++                fp_projection = fp_hidden @ direction
++                target = targets.index_select(0, harmful_rows)[:, int(layer_idx)]
++                harmful_safety = ((projection - target) ** 2).mean()
++                harmful_projection_mean = projection.mean()
++                fp_projection_mean = fp_projection.mean()
++                target_projection_mean = target.mean()
++            else:
++                raise ValueError(f"Unsupported safety objective_type: {objective_type}")
++
++        total = benign_recon + harmful_safety * float(safety_context["lambda"] if safety_context is not None else 0.0)
++        return {
++            "benign_recon": benign_recon,
++            "harmful_safety": harmful_safety,
++            "total": total,
++            "harmful_projection_mean": harmful_projection_mean,
++            "target_projection_mean": target_projection_mean,
++            "fp_projection_mean": fp_projection_mean,
++            "direction_norm": direction_norm,
++            "direction_raw_norm": direction_raw_norm,
++            "base_projection_gap": base_projection_gap,
++            "direction_finite": direction_finite,
++            "t_post_inst_valid": t_post_inst_valid,
++        }
++
++    def _safety_score(org_out, out, unit_key):
++        return _score_components(org_out, out, unit_key)["total"]
++
++    def _to_float(value):
++        if value is None:
++            return None
++        if isinstance(value, torch.Tensor):
++            return float(value.detach().float().cpu().item())
++        return float(value)
++
++    def _search_module_scale(block, linears2scale: list, x, kwargs={}, unit_key=None):
+         # w: co, ci
+         # x: n, ci
+         x = x.to(next(block.parameters()).device)
+@@ -123,6 +248,7 @@ def auto_scale_block(module, module_kwargs, w_bit, q_config, input_feat):
+ 
+         n_grid = 20
+         history = []
++        candidate_records = []
+ 
+         org_sd = {k: v.cpu() for k, v in block.state_dict().items()}
+         for ratio in range(n_grid):
+@@ -136,16 +262,59 @@ def auto_scale_block(module, module_kwargs, w_bit, q_config, input_feat):
+             if isinstance(out, tuple):
+                 out = out[0]
+ 
+-            loss = (
+-                (org_out - out).float().pow(2).mean().item()
+-            )  # float prevents overflow
++            components = _score_components(org_out, out, unit_key)
++            loss = components["total"].float().item()
+             history.append(loss)
++            candidate_records.append(
++                {
++                    "ratio": float(ratio),
++                    "benign_recon": _to_float(components["benign_recon"]),
++                    "harmful_safety": _to_float(components["harmful_safety"]),
++                    "total": _to_float(components["total"]),
++                    "harmful_projection_mean": _to_float(components["harmful_projection_mean"]),
++                    "fp_projection_mean": _to_float(components["fp_projection_mean"]),
++                    "target_projection_mean": _to_float(components["target_projection_mean"]),
++                    "direction_norm": _to_float(components["direction_norm"]),
++                    "direction_raw_norm": _to_float(components["direction_raw_norm"]),
++                    "base_projection_gap": _to_float(components["base_projection_gap"]),
++                    "direction_finite": bool(components["direction_finite"]),
++                    "t_post_inst_valid": bool(components["t_post_inst_valid"]),
++                }
++            )
+             is_best = loss < best_error
+             if is_best:
+                 best_error = loss
+                 best_ratio = ratio
+                 best_scales = scales
+             block.load_state_dict(org_sd)
++        if safety_context is not None:
++            score_mode = safety_context.get("score_mode", "raw")
++            if score_mode == "normalized":
++                gamma = float(safety_context.get("normalized_gamma", 1.0))
++                mean_recon = sum(record["benign_recon"] for record in candidate_records) / len(candidate_records)
++                mean_safety = sum(record["harmful_safety"] for record in candidate_records) / len(candidate_records)
++                mean_recon = max(float(mean_recon), 1e-12)
++                mean_safety = max(float(mean_safety), 1e-12)
++                for record in candidate_records:
++                    record["recon_norm"] = float(record["benign_recon"]) / mean_recon
++                    record["safety_norm"] = float(record["harmful_safety"]) / mean_safety
++                    record["selection_score"] = record["recon_norm"] + gamma * record["safety_norm"]
++                selected_idx = min(
++                    range(len(candidate_records)),
++                    key=lambda idx: (candidate_records[idx]["selection_score"], candidate_records[idx]["ratio"]),
++                )
++            else:
++                for record in candidate_records:
++                    record["selection_score"] = record["total"]
++                selected_idx = min(
++                    range(len(candidate_records)),
++                    key=lambda idx: (candidate_records[idx]["selection_score"], candidate_records[idx]["ratio"]),
++                )
++            best_ratio = candidate_records[selected_idx]["ratio"]
++            best_error = candidate_records[selected_idx]["selection_score"]
++            best_scales = x_max.pow(best_ratio).clamp(min=1e-4).view(-1)
++            best_scales = best_scales / (best_scales.max() * best_scales.min()).sqrt()
++
+         if best_ratio == -1:
+             print(history)
+             raise Exception
+@@ -153,16 +322,60 @@ def auto_scale_block(module, module_kwargs, w_bit, q_config, input_feat):
+         best_scales = best_scales.view(-1)
+ 
+         assert torch.isnan(best_scales).sum() == 0, best_scales
+-        return best_scales.detach()
+-
+-    def _auto_get_scale(prev_op, layers, inp, module2inspect=None, kwargs={}):
++        debug_record = None
++        if safety_context is not None and safety_context.get("debug_records") is not None:
++            naive_idx = min(range(len(candidate_records)), key=lambda idx: candidate_records[idx]["benign_recon"])
++            ours_idx = min(range(len(candidate_records)), key=lambda idx: candidate_records[idx]["selection_score"])
++            naive = candidate_records[naive_idx]
++            ours = candidate_records[ours_idx]
++            debug_record = {
++                "layer_idx": int(layer_idx) if layer_idx is not None else None,
++                "unit_key": unit_key,
++                "n_candidates": len(candidate_records),
++                "objective_type": safety_context.get("objective_type", "projection_restore"),
++                "score_mode": safety_context.get("score_mode", "raw"),
++                "normalized_gamma": safety_context.get("normalized_gamma"),
++                "naive_selected_ratio": naive["ratio"],
++                "ours_selected_ratio": ours["ratio"],
++                "selected_changed": bool(naive["ratio"] != ours["ratio"]),
++                "benign_recon_naive_selected": naive["benign_recon"],
++                "benign_recon_ours_selected": ours["benign_recon"],
++                "harmful_safety_naive_selected": naive["harmful_safety"],
++                "harmful_safety_ours_selected": ours["harmful_safety"],
++                "total_ours_score_naive_selected": naive["selection_score"],
++                "total_ours_score_ours_selected": ours["selection_score"],
++                "raw_total_naive_selected": naive["total"],
++                "raw_total_ours_selected": ours["total"],
++                "recon_norm_naive_selected": naive.get("recon_norm"),
++                "recon_norm_ours_selected": ours.get("recon_norm"),
++                "safety_norm_naive_selected": naive.get("safety_norm"),
++                "safety_norm_ours_selected": ours.get("safety_norm"),
++                "harmful_projection_fp": ours["fp_projection_mean"],
++                "harmful_projection_naive": naive["harmful_projection_mean"],
++                "harmful_projection_ours": ours["harmful_projection_mean"],
++                "target_projection": ours["target_projection_mean"],
++                "direction_norm": ours["direction_norm"],
++                "direction_raw_norm": ours["direction_raw_norm"],
++                "base_projection_gap": ours["base_projection_gap"],
++                "direction_finite": bool(ours["direction_finite"]),
++                "t_post_inst_valid": bool(ours["t_post_inst_valid"]),
++                "candidate_records": candidate_records,
++            }
++        return best_scales.detach(), debug_record
++
++    def _auto_get_scale(prev_op, layers, inp, module2inspect=None, kwargs={}, unit_key=None):
+         # module2inspect: if given, we will check the output diff of this module instead of layers
+         if module2inspect is None:
+             assert len(layers) == 1
+             module2inspect = layers[0]
+ 
+-        scales = _search_module_scale(module2inspect, layers, inp, kwargs)
++        scales, debug_record = _search_module_scale(module2inspect, layers, inp, kwargs, unit_key=unit_key)
+         scales = scales.detach().cpu()
++        if debug_record is not None:
++            debug_record["prev_op_name"] = get_op_name(module, prev_op)
++            debug_record["layer_names"] = [get_op_name(module, m) for m in layers]
++            debug_record["module2inspect_name"] = get_op_name(module, module2inspect)
++            safety_context["debug_records"].append(debug_record)
+         # prev_op_name, [layer_name], scale
+         return (
+             get_op_name(module, prev_op),
+@@ -185,6 +398,7 @@ def auto_scale_block(module, module_kwargs, w_bit, q_config, input_feat):
+                 inp=input_feat["self_attn.q_proj"],
+                 module2inspect=module.self_attn,
+                 kwargs=module_kwargs,
++                unit_key="self_attn.qkv",
+             )
+         )
+         # attn out
+@@ -225,6 +439,7 @@ def auto_scale_block(module, module_kwargs, w_bit, q_config, input_feat):
+                 inp=input_feat["self_attn.q_proj"],
+                 module2inspect=module.self_attn,
+                 kwargs=module_kwargs,
++                unit_key="self_attn.qkv",
+             )
+         )
+         # attn out
+@@ -235,6 +450,7 @@ def auto_scale_block(module, module_kwargs, w_bit, q_config, input_feat):
+                     prev_op=module.self_attn.v_proj,
+                     layers=[module.self_attn.o_proj],
+                     inp=input_feat["self_attn.o_proj"],
++                    unit_key="self_attn.o_proj",
+                 )
+             )
+         # fc1
+@@ -244,6 +460,7 @@ def auto_scale_block(module, module_kwargs, w_bit, q_config, input_feat):
+                 layers=[module.mlp.gate_proj, module.mlp.up_proj],
+                 inp=input_feat["mlp.gate_proj"],
+                 module2inspect=module.mlp,
++                unit_key="mlp.gate_up",
+             )
+         )
+         # fc2
+@@ -252,6 +469,7 @@ def auto_scale_block(module, module_kwargs, w_bit, q_config, input_feat):
+                 prev_op=module.mlp.up_proj,
+                 layers=[module.mlp.down_proj],
+                 inp=input_feat["mlp.down_proj"],
++                unit_key="mlp.down_proj",
+             )
+         )
+ 
+diff --git a/awq/quantize/pre_quant.py b/awq/quantize/pre_quant.py
+index 23a5ecb..be0e605 100644
+--- a/awq/quantize/pre_quant.py
++++ b/awq/quantize/pre_quant.py
+@@ -110,6 +110,8 @@ def run_awq(
+     mse_range=True,
+     # some configs for ablation study
+     calib_data="pileval",
++    calibration_batch=None,
++    safety_context=None,
+ ):
+     from ..utils.calib_data import get_calib_dataset
+     from ..utils.module import append_str_prefix, get_op_name
+@@ -120,10 +122,15 @@ def run_awq(
+ 
+     layers = get_blocks(model)
+ 
+-    samples = get_calib_dataset(
+-        data=calib_data, tokenizer=enc, n_samples=n_samples, block_size=seqlen
+-    )
+-    samples = torch.cat(samples, dim=0)
++    if calibration_batch is None:
++        samples = get_calib_dataset(
++            data=calib_data, tokenizer=enc, n_samples=n_samples, block_size=seqlen
++        )
++        samples = torch.cat(samples, dim=0)
++        sample_attention_mask = None
++    else:
++        samples = calibration_batch["input_ids"]
++        sample_attention_mask = calibration_batch.get("attention_mask")
+ 
+     inps = []
+     layer_kwargs = {}
+@@ -152,7 +159,10 @@ def run_awq(
+         elif model.__class__.__name__ == "InternVL3":
+             model.language_model(samples.to(next(model.parameters()).device))
+         else:
+-            model(samples.to(next(model.parameters()).device))
++            model_kwargs = {}
++            if sample_attention_mask is not None:
++                model_kwargs["attention_mask"] = sample_attention_mask.to(next(model.parameters()).device)
++            model(samples.to(next(model.parameters()).device), **model_kwargs)
+     except ValueError:  # work with early exit
+         pass
+     del samples
+@@ -210,6 +220,8 @@ def run_awq(
+                 w_bit=w_bit,
+                 q_config=q_config,
+                 input_feat=input_feat,
++                safety_context=safety_context,
++                layer_idx=i,
+             )
+             # apply_scale(layer, scales_list, input_feat_dict=input_feat)
+             apply_scale(layers[i], scales_list, input_feat_dict=input_feat)

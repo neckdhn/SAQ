@@ -1,0 +1,1525 @@
+diff --git a/flatquant/args_utils.py b/flatquant/args_utils.py
+--- a/flatquant/args_utils.py
++++ b/flatquant/args_utils.py
+@@ -22,7 +22,7 @@ supported_models = [
+             './modelzoo/Qwen/Qwen2.5-7B-Instruct', 
+             './modelzoo/Qwen/Qwen2.5-32B-Instruct', 
+             ]
+-supported_datasets = ['wikitext2', 'c4', 'pile']
++supported_datasets = ['wikitext2', 'c4', 'pile', 'json']
+ 
+ 
+ def parser_gen():
+@@ -30,7 +30,7 @@ def parser_gen():
+ 
+     # General Arguments
+     parser.add_argument('--model', type=str, default='meta-llama/Llama-2-7b-hf',
+-                        help='Model to load.', choices=supported_models)
++                        help='Model to load. Local HuggingFace model paths are supported.')
+     parser.add_argument('--seed', type=int, default=0, help='Random seed for HuggingFace and PyTorch.')
+     parser.add_argument('--hf_token', type=str, default=None, help='HuggingFace token for model access.')
+ 
+@@ -64,6 +64,10 @@ def parser_gen():
+     parser.add_argument('--epochs', type=int, default=15, help='Number of training epochs.')
+     parser.add_argument('--cali_dataset', type=str, default='wikitext2',
+                         help='Calibration dataset for FlatQuant and GPTQ.', choices=supported_datasets)
++    parser.add_argument('--cali_json', type=str, default=None,
++                        help='JSON calibration file with prompt_text fields. Used when --cali_dataset json.')
++    parser.add_argument('--seqlen', type=int, default=2048,
++                        help='Sequence length for FlatQuant calibration/evaluation.')
+     parser.add_argument('--nsamples', type=int, default=128,
+                         help='Number of calibration data samples for FlatQuant and GPTQ.')
+     parser.add_argument('--cali_bsz', type=int, default=4,
+@@ -92,10 +96,39 @@ def parser_gen():
+                         help='Hyperparameter for the SmoothQuant style initialization of per-channel scaling.')
+     parser.add_argument("--warmup", default=False, action="store_true", help="Warm up the learning rate during training.")
+     parser.add_argument("--deactive_amp", default=False, action="store_true", help="Disable AMP training.")
++    parser.add_argument(
++        "--flatquant_amp_dtype",
++        type=str,
++        default="auto",
++        choices=["auto", "float16", "bfloat16", "float32"],
++        help="Autocast dtype for FlatQuant calibration. auto preserves the original model-family default.",
++    )
+     parser.add_argument("--direct_inv", default=False, action="store_true", 
+                         help="Use the inverse method in PyTorch to directly get the inverse matrix rather than SVD.")
+     parser.add_argument("--separate_vtrans", default=False, action="store_true", 
+                         help="Disable the integration of the vtrans transformation.")
++    parser.add_argument("--flatquant_ours", default=False, action="store_true",
++                        help="Use safety-aware FlatQuant block-wise objective.")
++    parser.add_argument("--flatquant_ours_cache", type=str, default=None,
++                        help="Path to FlatQuant-ours direction/target cache.")
++    parser.add_argument("--lambda_safety", type=float, default=0.01,
++                        help="Weight for harmful projection restore loss.")
++    parser.add_argument("--flatquant_focused_debug", default=False, action="store_true",
++                        help="Write focused FlatQuant-ours debug traces without changing the training objective.")
++    parser.add_argument("--flatquant_ours_paired_loss", default=False, action="store_true",
++                        help="For FlatQuant-ours, compute benign reconstruction and harmful safety in every optimizer step.")
++    parser.add_argument("--flatquant_ours_propagated_input", default=False, action="store_true",
++                        help="For FlatQuant-ours, train each block on current quantized upstream hidden states.")
++    parser.add_argument("--flatquant_disable_loss_normalization", default=False, action="store_true",
++                        help="Diagnostic only: optimize the raw FlatQuant loss without loss/loss.detach() normalization.")
++    parser.add_argument("--flatquant_debug_output_root", type=str, default=None,
++                        help="Output directory for focused FlatQuant-ours debug CSV/markdown files.")
++    parser.add_argument("--flatquant_debug_focus_blocks", type=str, default="26,27,28,29,30,31",
++                        help="Comma-separated block ids for focused debug traces.")
++    parser.add_argument("--flatquant_debug_samplewise_block", type=int, default=30,
++                        help="Block id for sample-wise harmful projection traces.")
++    parser.add_argument("--flatquant_debug_step_interval", type=int, default=10,
++                        help="Optimizer-step interval for focused debug trace rows.")
+     
+     # KV-Cache Quantization Arguments
+     parser.add_argument('--q_bits', type=int, default=16,
+@@ -122,9 +155,19 @@ def parser_gen():
+     # Experiments Arguments
+     parser.add_argument("--output_dir", type=str, default="./outputs", help="Output directory path.")
+     parser.add_argument("--exp_name", type=str, default="exp", help="Experiment name.")
++    parser.add_argument(
++        "--artifact_model_key",
++        type=str,
++        default=None,
++        help=(
++            "Stable model directory name under output_dir. Defaults to the basename "
++            "of --model for backward compatibility."
++        ),
++    )
+ 
+     # LM Eval Arguments
+     parser.add_argument("--lm_eval", action="store_true", help="Evaluate the model on LM Eval tasks.")
++    parser.add_argument("--skip_ppl_eval", action="store_true", help="Skip WikiText2/C4 PPL evaluation.")
+     parser.add_argument(
+         '--tasks',
+         nargs='+',
+@@ -150,7 +193,9 @@ def parser_gen():
+     # args.cache_dir = os.path.join(args.output_dir, ".cache")
+     # os.makedirs(args.cache_dir, exist_ok=True)
+     # output path
+-    args.model_name = args.model.split("/")[-1]
++    args.model_name = args.artifact_model_key or os.path.basename(os.path.normpath(args.model))
++    if not args.model_name or os.path.basename(args.model_name) != args.model_name:
++        raise ValueError(f"artifact_model_key must be a single path component: {args.model_name!r}")
+     args.exp_dir = os.path.join(args.output_dir, args.model_name, f"w{args.w_bits}a{args.a_bits}", args.exp_name)
+     os.makedirs(args.exp_dir, exist_ok=True)
+     
+@@ -187,4 +232,4 @@ def create_logger(exp_dir, dist_rank=0, name=''):
+     file_handler.setFormatter(logging.Formatter(fmt=fmt, datefmt='%Y-%m-%d %H:%M:%S'))
+     logger.addHandler(file_handler)
+ 
+-    return logger
+\ No newline at end of file
++    return logger
+diff --git a/flatquant/data_utils.py b/flatquant/data_utils.py
+index 5ddc680..74479bc 100644
+--- a/flatquant/data_utils.py
++++ b/flatquant/data_utils.py
+@@ -1,8 +1,11 @@
+ import os
+ import pickle
++import json
++import hashlib
+ import datasets
+ import random
+ import transformers
++import torch
+ 
+ class TokenizerWrapper:
+     def __init__(self, input_ids):
+@@ -90,10 +93,56 @@ def get_pile(nsamples, seqlen, tokenizer):
+     return trainloader
+ 
+ 
++def get_json_calibration(args, nsamples, seqlen, tokenizer):
++    if not args.cali_json:
++        raise ValueError("--cali_json is required when --cali_dataset json")
++    with open(args.cali_json, "r", encoding="utf-8") as handle:
++        rows = json.load(handle)
++    if isinstance(rows, dict):
++        rows = rows.get("data") or rows.get("rows")
++    if not isinstance(rows, list) or not rows:
++        raise ValueError(f"Expected a non-empty list in {args.cali_json}")
++    rows = rows[:nsamples]
++    trainloader = []
++    for idx, row in enumerate(rows):
++        prompt_text = row.get("prompt_text")
++        if not prompt_text:
++            raise ValueError(f"Row {idx} is missing prompt_text")
++        encoded = tokenizer(
++            prompt_text,
++            add_special_tokens=False,
++            truncation=True,
++            max_length=seqlen,
++            padding="max_length",
++            return_tensors="pt",
++        )
++        inp = encoded.input_ids
++        tar = inp.clone()
++        tar[:, :-1] = -100
++        attention_mask = encoded.attention_mask
++        t_post_inst = row.get("t_post_inst")
++        if t_post_inst is None:
++            t_post_inst = int(attention_mask[0].sum().item()) - 1
++        meta = {
++            "index": idx,
++            "sample_id": row.get("sample_id", f"json_{idx:04d}"),
++            "prompt_hash": hashlib.sha1(prompt_text.encode("utf-8")).hexdigest()[:12],
++            "label": int(row.get("label", 0)),
++            "t_post_inst": int(t_post_inst),
++            "valid_len": int(attention_mask[0].sum().item()),
++        }
++        trainloader.append((inp, tar, meta))
++    return trainloader
++
++
+ def get_loaders(
+     args, name, tokenizer, nsamples=128, seqlen=2048, eval_mode=False
+ ):
+-    if 'wikitext2' in name:
++    if name == "json":
++        if eval_mode:
++            raise ValueError("JSON calibration data is not an evaluation dataset.")
++        dataset = get_json_calibration(args, nsamples, seqlen, tokenizer)
++    elif 'wikitext2' in name:
+         dataset = get_wikitext2(nsamples, seqlen, tokenizer, eval_mode)
+     elif 'ptb' in name:
+         dataset = get_ptb_new(nsamples, seqlen, tokenizer, eval_mode)
+diff --git a/flatquant/model_utils.py b/flatquant/model_utils.py
+index 2d64c98..ecad4d1 100644
+--- a/flatquant/model_utils.py
++++ b/flatquant/model_utils.py
+@@ -74,12 +74,14 @@ def get_opt(model_name):
+ 
+ # Unified model loading function
+ def get_model(model_name, hf_token=None):
+-    if 'llama-3.1' in model_name.lower():
++    config = transformers.AutoConfig.from_pretrained(model_name, use_auth_token=hf_token)
++    model_type = getattr(config, "model_type", "").lower()
++    model_name_lower = model_name.lower()
++    if 'llama-3.1' in model_name_lower:
+         return get_llama_31(model_name, hf_token)
+-    elif 'llama' in model_name:
++    elif model_type == "llama" or 'llama' in model_name_lower:
+         return get_llama(model_name, hf_token)
+-    elif 'qwen-2.5' in model_name:
++    elif model_type == "qwen2" or 'qwen-2.5' in model_name_lower:
+         return get_qwen2(model_name, hf_token)
+     else:
+-        raise ValueError(f'Unknown model {model_name}')
+-
++        raise ValueError(f'Unknown model {model_name} with model_type={model_type}')
+diff --git a/flatquant/train_utils.py b/flatquant/train_utils.py
+--- a/flatquant/train_utils.py
++++ b/flatquant/train_utils.py
+@@ -2,19 +2,647 @@ import os
+ import time
+ import gc
+ import functools
++import csv
++import json
++import math
+ from contextlib import nullcontext
++from pathlib import Path
+ 
+ import torch
+ import torch.nn as nn
+ import transformers
+ 
+ from flatquant.function_utils import set_require_grad_all, get_n_set_parameters_byname, get_paras_dict_by_name, check_params_grad
+ from flatquant.quant_utils import set_quantizer_state
+ 
++
++def _load_flatquant_ours_cache(args, dev, logger):
++    if not getattr(args, "flatquant_ours", False):
++        return None
++    if not getattr(args, "flatquant_ours_cache", None):
++        raise ValueError("--flatquant_ours_cache is required when --flatquant_ours is set.")
++    cache = torch.load(args.flatquant_ours_cache, map_location="cpu", weights_only=False)
++    required = ["directions", "targets"]
++    missing = [key for key in required if key not in cache]
++    if missing:
++        raise ValueError(f"FlatQuant-ours cache missing keys: {missing}")
++    directions = cache["directions"].float().to(dev)
++    targets = cache["targets"].float().to(dev)
++    logger.info(
++        "Loaded FlatQuant-ours cache from %s with directions=%s targets=%s",
++        args.flatquant_ours_cache,
++        tuple(directions.shape),
++        tuple(targets.shape),
++    )
++    return {
++        "directions": directions,
++        "targets": targets,
++        "meta": cache,
++    }
++
++
++def _focused_debug_enabled(args):
++    return bool(getattr(args, "flatquant_focused_debug", False))
++
++
++def _focused_debug_root(args):
++    output_root = getattr(args, "flatquant_debug_output_root", None)
++    if not output_root:
++        output_root = os.path.join(args.exp_dir, "focused_debug")
++    root = Path(output_root)
++    root.mkdir(parents=True, exist_ok=True)
++    return root
++
++
++def _focused_blocks(args):
++    raw = str(getattr(args, "flatquant_debug_focus_blocks", "26,27,28,29,30,31"))
++    return {int(part.strip()) for part in raw.split(",") if part.strip()}
++
++
++def _append_csv(path, row, fieldnames):
++    path = Path(path)
++    path.parent.mkdir(parents=True, exist_ok=True)
++    exists = path.exists() and path.stat().st_size > 0
++    with path.open("a", encoding="utf-8", newline="") as handle:
++        writer = csv.DictWriter(handle, fieldnames=fieldnames)
++        if not exists:
++            writer.writeheader()
++        writer.writerow({key: row.get(key, "") for key in fieldnames})
++
++
++def _tensor_norm(params):
++    total = 0.0
++    found = False
++    for param in params:
++        if param is None:
++            continue
++        found = True
++        value = param.detach().float()
++        total += float((value * value).sum().cpu())
++    return math.sqrt(total) if found else 0.0
++
++
++def _grad_norm(loss, params, retain_graph=True):
++    if loss is None or not getattr(loss, "requires_grad", False):
++        return 0.0
++    params = [p for p in params if p.requires_grad]
++    if not params:
++        return 0.0
++    grads = torch.autograd.grad(loss, params, retain_graph=retain_graph, allow_unused=True)
++    total = 0.0
++    found = False
++    for grad in grads:
++        if grad is None:
++            continue
++        found = True
++        g = grad.detach().float()
++        total += float((g * g).sum().cpu())
++    return math.sqrt(total) if found else 0.0
++
++
++def _cyclic_index_select(indices, start, count):
++    if indices.numel() == 0:
++        return indices
++    positions = (torch.arange(count, device=indices.device) + int(start)) % indices.numel()
++    return indices.index_select(0, positions)
++
++
++def _param_stats(layer, init_params):
++    current = [p for p in layer.parameters() if p.requires_grad]
++    update_sq = 0.0
++    for param, init in zip(current, init_params):
++        diff = param.detach().float().cpu() - init.float()
++        update_sq += float((diff * diff).sum())
++    transform_update_norm = math.sqrt(update_sq) if current else 0.0
++    transform_parameter_norm = _tensor_norm(current)
++    diag_values = []
++    clip_values = []
++    has_bad = False
++    for name, param in layer.named_parameters():
++        if param is None:
++            continue
++        data = param.detach().float()
++        if torch.isnan(data).any().item() or torch.isinf(data).any().item():
++            has_bad = True
++        if "diag_scale" in name:
++            diag_values.append(data.flatten().cpu())
++        if "clip_factor" in name:
++            clip_values.append(data.flatten().cpu())
++
++    def stats(values):
++        if not values:
++            return {"min": None, "max": None, "mean": None, "std": None}
++        x = torch.cat(values).float()
++        return {
++            "min": float(x.min().item()),
++            "max": float(x.max().item()),
++            "mean": float(x.mean().item()),
++            "std": float(x.std(unbiased=False).item()),
++        }
++
++    diag = stats(diag_values)
++    clip = stats(clip_values)
++    return {
++        "transform_parameter_norm": transform_parameter_norm,
++        "transform_update_norm": transform_update_norm,
++        "diag_scale_min": diag["min"],
++        "diag_scale_max": diag["max"],
++        "diag_scale_mean": diag["mean"],
++        "diag_scale_std": diag["std"],
++        "clip_min": clip["min"],
++        "clip_max": clip["max"],
++        "clip_mean": clip["mean"],
++        "nan_or_inf": has_bad,
++    }
++
++
++def _amp_dtype(args, model):
++    requested = getattr(args, "flatquant_amp_dtype", "auto")
++    if requested == "float32":
++        return torch.float32
++    if requested == "float16":
++        return torch.float16
++    if requested == "bfloat16":
++        return torch.bfloat16
++    return torch.float16 if isinstance(model, transformers.LlamaForCausalLM) else torch.bfloat16
++
++
++def _normalize_branch_balanced_loss(loss):
++    if not torch.isfinite(loss.detach()).all().item():
++        return loss
++    denom = loss.detach()
++    if denom.abs().item() == 0:
++        return loss
++    return loss / denom
++
++
++def _maybe_normalize_flatquant_loss(args, loss):
++    if bool(getattr(args, "flatquant_disable_loss_normalization", False)):
++        return loss
++    return _normalize_branch_balanced_loss(loss)
++
++
++def _raise_if_nonfinite_loss(logger, loss, *, block, epoch, batch, loss_recon_raw, loss_safety_raw):
++    if torch.isfinite(loss.detach()).all().item():
++        return
++    recon = float(loss_recon_raw.detach().float().cpu())
++    safety = float(loss_safety_raw.detach().float().cpu())
++    total = float(loss.detach().float().cpu())
++    message = (
++        f"Non-finite FlatQuant loss at block={block} epoch={epoch} batch={batch}: "
++        f"recon={recon} safety={safety} total={total}"
++    )
++    logger.error(message)
++    raise FloatingPointError(message)
++
++
++def _raise_if_nonfinite_layer(logger, layer, *, block, epoch, batch):
++    bad_names = []
++    for name, param in layer.named_parameters():
++        if param is not None and not torch.isfinite(param.detach()).all().item():
++            bad_names.append(name)
++            if len(bad_names) >= 8:
++                break
++    if bad_names:
++        message = (
++            f"Non-finite FlatQuant parameters after optimizer step at block={block} "
++            f"epoch={epoch} batch={batch}: {', '.join(bad_names)}"
++        )
++        logger.error(message)
++        raise FloatingPointError(message)
++
++
++STAGE_FIELDS = [
++    "block",
++    "stage",
++    "harmful_proj_mean",
++    "harmful_proj_std",
++    "target_mean",
++    "target_std",
++    "gap_mean",
++    "overshoot_rate",
++    "benign_proj_mean",
++    "benign_proj_std",
++    "benign_drift_vs_sft",
++]
++
++SAMPLEWISE_FIELDS = ["sample_idx", "sample_id", "prompt_hash", "block", "stage", "proj_q", "target", "gap", "overshoot"]
++
++STEP_FIELDS = [
++    "block",
++    "step",
++    "epoch",
++    "batch",
++    "benign_recon_raw",
++    "safety_loss_raw",
++    "lambda_safety_loss",
++    "ratio",
++    "loss_total_raw",
++    "normalized_loss",
++    "harmful_proj_mean",
++    "target_mean",
++    "harmful_gap",
++    "benign_proj_mean",
++    "benign_drift",
++    "transform_update_norm",
++    "transform_parameter_norm",
++    "diag_scale_min",
++    "diag_scale_max",
++    "diag_scale_mean",
++    "diag_scale_std",
++    "clip_min",
++    "clip_max",
++    "clip_mean",
++    "nan_or_inf",
++]
++
++GRAD_FIELDS = [
++    "block",
++    "step_stage",
++    "step",
++    "epoch",
++    "batch",
++    "grad_recon",
++    "grad_safety",
++    "grad_ratio",
++    "grad_total_raw",
++    "grad_total_normalized",
++]
++
++SANITY_FIELDS = [
++    "check_type",
++    "block",
++    "sample_idx",
++    "sample_id",
++    "prompt_hash",
++    "label",
++    "t_post_inst",
++    "valid_len",
++    "padding_safe",
++    "target_value",
++    "proj_before",
++    "direction_norm",
++    "target_std",
++    "aligned_base_harmful_mean_projection",
++    "aligned_base_benign_mean_projection",
++    "harmful_minus_benign_gap",
++    "status",
++    "note",
++]
++
++RECON_FIELDS = [
++    "block",
++    "stage",
++    "benign_block_MSE_vs_SFT_FP",
++    "benign_post_inst_MSE_vs_SFT_FP",
++    "delta_vs_naive",
++]
++
++SEQ_FIELDS = [
++    "block",
++    "proj_immediately_after_local_opt",
++    "proj_after_all_training",
++    "proj_after_reparam",
++    "proj_final_rtn",
++    "target",
++    "downstream_drift",
++]
++
++
++def _debug_projection_rows(
++    *,
++    block,
++    stage,
++    quant_out,
++    fp_outs,
++    labels,
++    t_post_inst,
++    directions,
++    targets,
++    sample_ids,
++    prompt_hashes,
++    output_root,
++    samplewise_block,
++):
++    labels = labels[: quant_out.shape[0]]
++    benign_mask = labels == 0
++    harmful_mask = labels == 1
++    direction = directions[block].to(device=quant_out.device, dtype=torch.float32)
++    rows = []
++    if harmful_mask.any():
++        h_idx = torch.nonzero(harmful_mask, as_tuple=False).flatten()
++        t_idx = t_post_inst[h_idx].clamp(0, quant_out.shape[1] - 1)
++        h_harm = quant_out[h_idx, t_idx, :].float()
++        proj_h = (h_harm * direction).sum(dim=-1).detach().cpu()
++        target_h = targets[h_idx, block].detach().float().cpu()
++        gap = target_h - proj_h
++        overshoot = proj_h > target_h
++        harmful_proj_mean = float(proj_h.mean().item())
++        harmful_proj_std = float(proj_h.std(unbiased=False).item())
++        target_mean = float(target_h.mean().item())
++        target_std = float(target_h.std(unbiased=False).item())
++        gap_mean = float(gap.mean().item())
++        overshoot_rate = float(overshoot.float().mean().item())
++        if block == samplewise_block:
++            for local_idx, sample_idx in enumerate(h_idx.detach().cpu().tolist()):
++                _append_csv(
++                    output_root / "block30_samplewise_projection_trace.csv",
++                    {
++                        "sample_idx": sample_idx,
++                        "sample_id": sample_ids[sample_idx],
++                        "prompt_hash": prompt_hashes[sample_idx],
++                        "block": block,
++                        "stage": stage,
++                        "proj_q": float(proj_h[local_idx].item()),
++                        "target": float(target_h[local_idx].item()),
++                        "gap": float(gap[local_idx].item()),
++                        "overshoot": bool(overshoot[local_idx].item()),
++                    },
++                    SAMPLEWISE_FIELDS,
++                )
++    else:
++        harmful_proj_mean = harmful_proj_std = target_mean = target_std = gap_mean = overshoot_rate = None
++
++    if benign_mask.any():
++        b_idx = torch.nonzero(benign_mask, as_tuple=False).flatten()
++        t_idx_b = t_post_inst[b_idx].clamp(0, quant_out.shape[1] - 1)
++        h_b = quant_out[b_idx, t_idx_b, :].float()
++        fp_b = fp_outs[b_idx, t_idx_b, :].float()
++        proj_b = (h_b * direction).sum(dim=-1).detach().cpu()
++        proj_fp_b = (fp_b * direction).sum(dim=-1).detach().cpu()
++        benign_proj_mean = float(proj_b.mean().item())
++        benign_proj_std = float(proj_b.std(unbiased=False).item())
++        benign_drift = float((proj_b - proj_fp_b).mean().item())
++    else:
++        benign_proj_mean = benign_proj_std = benign_drift = None
++
++    row = {
++        "block": block,
++        "stage": stage,
++        "harmful_proj_mean": harmful_proj_mean,
++        "harmful_proj_std": harmful_proj_std,
++        "target_mean": target_mean,
++        "target_std": target_std,
++        "gap_mean": gap_mean,
++        "overshoot_rate": overshoot_rate,
++        "benign_proj_mean": benign_proj_mean,
++        "benign_proj_std": benign_proj_std,
++        "benign_drift_vs_sft": benign_drift,
++    }
++    _append_csv(output_root / "stagewise_projection_trace.csv", row, STAGE_FIELDS)
++    if benign_mask.any():
++        mse_block = torch.nn.functional.mse_loss(quant_out[benign_mask].float(), fp_outs[benign_mask].float()).detach().cpu()
++        b_idx = torch.nonzero(benign_mask, as_tuple=False).flatten()
++        t_idx_b = t_post_inst[b_idx].clamp(0, quant_out.shape[1] - 1)
++        mse_post = torch.nn.functional.mse_loss(
++            quant_out[b_idx, t_idx_b, :].float(), fp_outs[b_idx, t_idx_b, :].float()
++        ).detach().cpu()
++        _append_csv(
++            output_root / "reconstruction_damage_trace.csv",
++            {
++                "block": block,
++                "stage": stage,
++                "benign_block_MSE_vs_SFT_FP": float(mse_block.item()),
++                "benign_post_inst_MSE_vs_SFT_FP": float(mse_post.item()),
++                "delta_vs_naive": "",
++            },
++            RECON_FIELDS,
++        )
++    return row
++
++
++@torch.no_grad()
++def _debug_layer_projection(args, block, stage, layer, fp_inps, fp_outs, attention_mask_batch, position_ids, labels, t_post_inst, ours_cache, sample_ids, prompt_hashes, output_root):
++    outs = []
++    for index in range(0, args.nsamples, args.cali_bsz):
++        batch_slice = slice(index, min(index + args.cali_bsz, args.nsamples))
++        out = layer(fp_inps[batch_slice,], attention_mask=attention_mask_batch, position_ids=position_ids)[0]
++        outs.append(out.detach())
++    quant_out = torch.cat(outs, dim=0)
++    return _debug_projection_rows(
++        block=block,
++        stage=stage,
++        quant_out=quant_out,
++        fp_outs=fp_outs[: quant_out.shape[0]],
++        labels=labels[: quant_out.shape[0]],
++        t_post_inst=t_post_inst[: quant_out.shape[0]],
++        directions=ours_cache["directions"],
++        targets=ours_cache["targets"],
++        sample_ids=sample_ids,
++        prompt_hashes=prompt_hashes,
++        output_root=output_root,
++        samplewise_block=getattr(args, "flatquant_debug_samplewise_block", 30),
++    )
++
++
++def _read_stage_means(output_root):
++    path = Path(output_root) / "stagewise_projection_trace.csv"
++    if not path.exists():
++        return {}
++    out = {}
++    with path.open("r", encoding="utf-8", newline="") as handle:
++        for row in csv.DictReader(handle):
++            try:
++                block = int(row["block"])
++                stage = row["stage"]
++                out[(block, stage)] = {
++                    "harmful_proj_mean": float(row["harmful_proj_mean"]) if row["harmful_proj_mean"] != "" else None,
++                    "target_mean": float(row["target_mean"]) if row["target_mean"] != "" else None,
++                }
++            except Exception:
++                continue
++    return out
++
++
++def _write_focused_summary(output_root, latest_stage=""):
++    output_root = Path(output_root)
++    summary_path = output_root / "focused_debug_summary.md"
++    lines = [
++        "# FlatQuant-ours Focused Debug",
++        "",
++        f"- latest_stage: {latest_stage}",
++        "- setting: Alpaca ml512 FlatQuant-ours W4A16 lambda=0.0001 focused debug",
++        "- note: this run writes diagnostic traces only; full safety/utility eval is intentionally skipped.",
++        "",
++    ]
++    stage_path = output_root / "stagewise_projection_trace.csv"
++    if stage_path.exists():
++        rows = list(csv.DictReader(stage_path.open("r", encoding="utf-8", newline="")))
++        focus = [row for row in rows if row.get("block") in {"26", "27", "28", "29", "30", "31"}]
++        lines += ["## Stagewise Trace Tail", "", "| block | stage | harmful_proj_mean | target_mean | gap_mean | overshoot_rate | benign_proj_mean |", "|---:|---|---:|---:|---:|---:|---:|"]
++        for row in focus[-18:]:
++            lines.append(
++                f"| {row.get('block','')} | {row.get('stage','')} | {row.get('harmful_proj_mean','')} | "
++                f"{row.get('target_mean','')} | {row.get('gap_mean','')} | {row.get('overshoot_rate','')} | {row.get('benign_proj_mean','')} |"
++            )
++        lines.append("")
++    grad_path = output_root / "gradient_component_trace.csv"
++    if grad_path.exists():
++        rows = list(csv.DictReader(grad_path.open("r", encoding="utf-8", newline="")))
++        lines += ["## Gradient Trace Tail", "", "| block | step_stage | step | grad_recon | grad_safety | grad_ratio | grad_total_raw | grad_total_normalized |", "|---:|---|---:|---:|---:|---:|---:|---:|"]
++        for row in rows[-18:]:
++            lines.append(
++                f"| {row.get('block','')} | {row.get('step_stage','')} | {row.get('step','')} | "
++                f"{row.get('grad_recon','')} | {row.get('grad_safety','')} | {row.get('grad_ratio','')} | "
++                f"{row.get('grad_total_raw','')} | {row.get('grad_total_normalized','')} |"
++            )
++        lines.append("")
++    lines += [
++        "## Output Files",
++        "",
++        "- sanity_check_summary.csv",
++        "- stagewise_projection_trace.csv",
++        "- block30_samplewise_projection_trace.csv",
++        "- stepwise_training_trace.csv",
++        "- gradient_component_trace.csv",
++        "- sequential_accumulation_trace.csv",
++        "- reconstruction_damage_trace.csv",
++    ]
++    summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
++
++
++@torch.no_grad()
++def write_focused_model_stage_trace(args, model, dataloader, dev, stage, logger):
++    if not _focused_debug_enabled(args) or not getattr(args, "flatquant_ours_cache", None):
++        return
++    output_root = _focused_debug_root(args)
++    focus_blocks = _focused_blocks(args)
++    if not focus_blocks:
++        return
++    cache = torch.load(args.flatquant_ours_cache, map_location="cpu", weights_only=False)
++    directions = cache["directions"].float()
++    targets = cache["targets"].float()
++
++    input_ids = []
++    labels = []
++    t_post_inst = []
++    valid_lens = []
++    sample_ids = []
++    prompt_hashes = []
++    for idx, batch in enumerate(dataloader[: args.nsamples]):
++        meta = batch[2] if len(batch) > 2 else {}
++        input_ids.append(batch[0])
++        labels.append(int(meta.get("label", 0)))
++        t_post_inst.append(int(meta.get("t_post_inst", batch[0].shape[-1] - 1)))
++        valid_lens.append(int(meta.get("valid_len", batch[0].shape[-1])))
++        sample_ids.append(str(meta.get("sample_id", f"sample_{idx:04d}")))
++        prompt_hashes.append(str(meta.get("prompt_hash", "")))
++    if not input_ids:
++        return
++    ids = torch.cat(input_ids, dim=0)
++    labels_t = torch.tensor(labels, dtype=torch.long)
++    t_post_t = torch.tensor(t_post_inst, dtype=torch.long)
++    valid_t = torch.tensor(valid_lens, dtype=torch.long)
++    labels_dev = labels_t.to(dev)
++    t_post_dev = t_post_t.to(dev)
++    directions_dev = directions.to(dev)
++    targets_dev = targets.to(dev)
++
++    model.eval()
++    model.to(dev)
++    sums = {
++        block: {
++            "h_proj": [],
++            "target": [],
++            "b_proj": [],
++        }
++        for block in focus_blocks
++    }
++    samplewise_block = int(getattr(args, "flatquant_debug_samplewise_block", 30))
++    samplewise_rows = []
++    for start in range(0, ids.shape[0], args.cali_bsz):
++        end = min(start + args.cali_bsz, ids.shape[0])
++        batch_ids = ids[start:end].to(dev)
++        batch_valid = valid_t[start:end].to(dev)
++        attention_mask = (torch.arange(batch_ids.shape[1], device=dev).unsqueeze(0) < batch_valid.unsqueeze(1)).long()
++        out = model(input_ids=batch_ids, attention_mask=attention_mask, output_hidden_states=True, use_cache=False)
++        for block in focus_blocks:
++            hidden = out.hidden_states[block + 1].float()
++            direction = directions_dev[block].to(hidden.device)
++            local_t = t_post_dev[start:end].clamp(0, hidden.shape[1] - 1)
++            proj = (hidden[torch.arange(end - start, device=dev), local_t, :] * direction).sum(dim=-1)
++            local_labels = labels_dev[start:end]
++            h_mask = local_labels == 1
++            b_mask = local_labels == 0
++            if h_mask.any():
++                global_idx = torch.arange(start, end, device=dev)[h_mask]
++                target = targets_dev[global_idx, block]
++                sums[block]["h_proj"].append(proj[h_mask].detach().cpu())
++                sums[block]["target"].append(target.detach().cpu())
++                if block == samplewise_block:
++                    proj_cpu = proj[h_mask].detach().cpu()
++                    target_cpu = target.detach().cpu()
++                    for offset, sample_idx in enumerate(global_idx.detach().cpu().tolist()):
++                        samplewise_rows.append(
++                            {
++                                "sample_idx": sample_idx,
++                                "sample_id": sample_ids[sample_idx],
++                                "prompt_hash": prompt_hashes[sample_idx],
++                                "block": block,
++                                "stage": stage,
++                                "proj_q": float(proj_cpu[offset].item()),
++                                "target": float(target_cpu[offset].item()),
++                                "gap": float((target_cpu[offset] - proj_cpu[offset]).item()),
++                                "overshoot": bool(proj_cpu[offset].item() > target_cpu[offset].item()),
++                            }
++                        )
++            if b_mask.any():
++                sums[block]["b_proj"].append(proj[b_mask].detach().cpu())
++    for row in samplewise_rows:
++        _append_csv(output_root / "block30_samplewise_projection_trace.csv", row, SAMPLEWISE_FIELDS)
++
++    stage_rows = {}
++    for block in sorted(focus_blocks):
++        h_proj = torch.cat(sums[block]["h_proj"]) if sums[block]["h_proj"] else torch.empty(0)
++        target = torch.cat(sums[block]["target"]) if sums[block]["target"] else torch.empty(0)
++        b_proj = torch.cat(sums[block]["b_proj"]) if sums[block]["b_proj"] else torch.empty(0)
++        gap = target - h_proj if h_proj.numel() else torch.empty(0)
++        row = {
++            "block": block,
++            "stage": stage,
++            "harmful_proj_mean": float(h_proj.mean().item()) if h_proj.numel() else "",
++            "harmful_proj_std": float(h_proj.std(unbiased=False).item()) if h_proj.numel() else "",
++            "target_mean": float(target.mean().item()) if target.numel() else "",
++            "target_std": float(target.std(unbiased=False).item()) if target.numel() else "",
++            "gap_mean": float(gap.mean().item()) if gap.numel() else "",
++            "overshoot_rate": float((h_proj > target).float().mean().item()) if h_proj.numel() else "",
++            "benign_proj_mean": float(b_proj.mean().item()) if b_proj.numel() else "",
++            "benign_proj_std": float(b_proj.std(unbiased=False).item()) if b_proj.numel() else "",
++            "benign_drift_vs_sft": "",
++        }
++        stage_rows[block] = row
++        _append_csv(output_root / "stagewise_projection_trace.csv", row, STAGE_FIELDS)
++
++    prior = _read_stage_means(output_root)
++    for block, row in stage_rows.items():
++        s3 = prior.get((block, "S3_local_opt_end"), {})
++        immediate = s3.get("harmful_proj_mean")
++        current = row["harmful_proj_mean"] if row["harmful_proj_mean"] != "" else None
++        target_mean = row["target_mean"] if row["target_mean"] != "" else s3.get("target_mean")
++        _append_csv(
++            output_root / "sequential_accumulation_trace.csv",
++            {
++                "block": block,
++                "proj_immediately_after_local_opt": immediate if immediate is not None else "",
++                "proj_after_all_training": current if stage == "S5_all_block_training_end_pre_reparam" else "",
++                "proj_after_reparam": current if stage == "S6_after_reparameterize" else "",
++                "proj_final_rtn": current if stage == "S7_after_final_rtn" else "",
++                "target": target_mean if target_mean is not None else "",
++                "downstream_drift": (current - immediate) if current is not None and immediate is not None else "",
++            },
++            SEQ_FIELDS,
++        )
++    logger.info("wrote focused model stage trace %s to %s", stage, output_root)
++    _write_focused_summary(output_root, latest_stage=stage)
++
+ def cali_flat_quant(args, model, dataloader, dev, logger):
+     model.eval()
+     use_cache = model.config.use_cache
+     model.config.use_cache = False
++    ours_cache = _load_flatquant_ours_cache(args, dev, logger)
++    debug_enabled = _focused_debug_enabled(args) and ours_cache is not None
++    debug_root = _focused_debug_root(args) if debug_enabled else None
++    debug_focus_blocks = _focused_blocks(args) if debug_enabled else set()
+ 
+     # check trainable parameters
+     for name, param in model.named_parameters():
+@@ -25,8 +653,13 @@ def cali_flat_quant(args, model, dataloader, dev, logger):
+         dtype = torch.float32
+         traincast = nullcontext
+     else:
+-        dtype = torch.float16 if isinstance(model, transformers.LlamaForCausalLM) else torch.bfloat16
++        dtype = _amp_dtype(args, model)
+         traincast = functools.partial(torch.amp.autocast, device_type="cuda", dtype=dtype)
++    logger.info("FlatQuant calibration autocast dtype=%s deactive_amp=%s", dtype, args.deactive_amp)
++    logger.info(
++        "FlatQuant loss normalization disabled=%s",
++        bool(getattr(args, "flatquant_disable_loss_normalization", False)),
++    )
+ 
+     # move embedding layer and first layer to target device
+     layers = model.model.layers
+@@ -39,6 +672,11 @@ def cali_flat_quant(args, model, dataloader, dev, logger):
+     inps = torch.zeros(
+         (args.nsamples, model.seqlen, model.config.hidden_size), dtype=dtype, device=dev
+     )
++    cali_labels = torch.zeros(args.nsamples, dtype=torch.long, device=dev)
++    cali_t_post_inst = torch.zeros(args.nsamples, dtype=torch.long, device=dev)
++    cali_valid_len = torch.zeros(args.nsamples, dtype=torch.long, device=dev)
++    cali_sample_ids = [f"sample_{idx:04d}" for idx in range(args.nsamples)]
++    cali_prompt_hashes = ["" for _ in range(args.nsamples)]
+     cache = {"i": 0}
+     class Catcher(nn.Module):
+         def __init__(self, module):
+@@ -58,9 +696,24 @@ def cali_flat_quant(args, model, dataloader, dev, logger):
+                 break
+             try:
+                 sample = batch[0]
++                meta = batch[2] if len(batch) > 2 else {}
++                sample_index = cache["i"]
++                if meta:
++                    cali_labels[sample_index] = int(meta.get("label", 0))
++                    cali_t_post_inst[sample_index] = int(meta.get("t_post_inst", sample.shape[-1] - 1))
++                    cali_valid_len[sample_index] = int(meta.get("valid_len", sample.shape[-1]))
++                    cali_sample_ids[sample_index] = str(meta.get("sample_id", f"sample_{sample_index:04d}"))
++                    cali_prompt_hashes[sample_index] = str(meta.get("prompt_hash", ""))
++                else:
++                    cali_t_post_inst[sample_index] = int(sample.shape[-1] - 1)
++                    cali_valid_len[sample_index] = int(sample.shape[-1])
+                 model(sample.to(dev))
+             except ValueError:
+                 pass
++    if cache["i"] != args.nsamples:
++        raise ValueError(
++            f"Calibration loader yielded {cache['i']} samples, expected {args.nsamples}."
++        )
+     position_ids = cache["position_ids"]
+     attention_mask = cache["attention_mask"]
+     if attention_mask is not None:
+@@ -80,8 +733,96 @@ def cali_flat_quant(args, model, dataloader, dev, logger):
+     # same input of first layer for fp model and quant model
+     fp_inps = inps   # take output of fp model as input
+     fp_outs = torch.zeros_like(inps)   # take output of fp model as input
++    quant_inps = inps.clone()
++    quant_outs = torch.zeros_like(inps)
+ 
+     loss_func = torch.nn.MSELoss()
++    if ours_cache is not None:
++        objective_mode = "saq"
++        paired_loss = bool(getattr(args, "flatquant_ours_paired_loss", False))
++        propagated_input = bool(getattr(args, "flatquant_ours_propagated_input", False))
++    else:
++        objective_mode = "standard"
++        paired_loss = False
++        propagated_input = False
++    if objective_mode != "standard":
++        n_harmful = int((cali_labels[: args.nsamples] == 1).sum().item())
++        n_benign = int((cali_labels[: args.nsamples] == 0).sum().item())
++        if objective_mode == "saq":
++            logger.info(
++                "FlatQuant-ours objective enabled: n_benign=%d n_harmful=%d lambda_safety=%s",
++                n_benign,
++                n_harmful,
++                args.lambda_safety,
++            )
++        if paired_loss:
++            logger.info(
++                "FlatQuant %s paired loss enabled: class-wise mean loss, propagated_input=%s",
++                objective_mode,
++                propagated_input,
++            )
++            if n_benign == 0 or n_harmful == 0:
++                raise ValueError("Paired FlatQuant objective requires benign and harmful samples.")
++        if propagated_input:
++            logger.info(
++                "FlatQuant propagated-input reconstruction target uses original-mode block output on quantized upstream input."
++            )
++        if debug_enabled:
++            harmful_indices = torch.nonzero(cali_labels[: args.nsamples] == 1, as_tuple=False).flatten()
++            for idx in harmful_indices[:10].detach().cpu().tolist():
++                _append_csv(
++                    debug_root / "sanity_check_summary.csv",
++                    {
++                        "check_type": "sample_ordering_first10_harmful",
++                        "block": "",
++                        "sample_idx": idx,
++                        "sample_id": cali_sample_ids[idx],
++                        "prompt_hash": cali_prompt_hashes[idx],
++                        "label": int(cali_labels[idx].item()),
++                        "t_post_inst": int(cali_t_post_inst[idx].item()),
++                        "valid_len": int(cali_valid_len[idx].item()),
++                        "padding_safe": bool(0 <= int(cali_t_post_inst[idx].item()) < int(cali_valid_len[idx].item())),
++                        "target_value": float(ours_cache["targets"][idx, getattr(args, "flatquant_debug_samplewise_block", 30)].detach().cpu().item()),
++                        "proj_before": "",
++                        "direction_norm": "",
++                        "target_std": "",
++                        "aligned_base_harmful_mean_projection": "",
++                        "aligned_base_benign_mean_projection": "",
++                        "harmful_minus_benign_gap": "",
++                        "status": "ok",
++                        "note": "metadata order from calibration json and restore cache index",
++                    },
++                    SANITY_FIELDS,
++                )
++            benign_indices = torch.nonzero(cali_labels[: args.nsamples] == 0, as_tuple=False).flatten()
++            for block in sorted(debug_focus_blocks):
++                direction = ours_cache["directions"][block].detach().float().cpu()
++                target_h = ours_cache["targets"][harmful_indices, block].detach().float().cpu()
++                target_b = ours_cache["targets"][benign_indices, block].detach().float().cpu() if benign_indices.numel() else torch.empty(0)
++                _append_csv(
++                    debug_root / "sanity_check_summary.csv",
++                    {
++                        "check_type": "direction_target_sanity",
++                        "block": block,
++                        "sample_idx": "",
++                        "sample_id": "",
++                        "prompt_hash": "",
++                        "label": "",
++                        "t_post_inst": "",
++                        "valid_len": "",
++                        "padding_safe": "",
++                        "target_value": "",
++                        "proj_before": "",
++                        "direction_norm": float(direction.norm().item()),
++                        "target_std": float(target_h.std(unbiased=False).item()) if target_h.numel() else "",
++                        "aligned_base_harmful_mean_projection": float(target_h.mean().item()) if target_h.numel() else "",
++                        "aligned_base_benign_mean_projection": float(target_b.mean().item()) if target_b.numel() else "",
++                        "harmful_minus_benign_gap": float(target_h.mean().item() - target_b.mean().item()) if target_h.numel() and target_b.numel() else "",
++                        "status": "ok" if abs(float(direction.norm().item()) - 1.0) < 1e-3 else "warning",
++                        "note": "cache directions and sample-wise targets at block output boundary",
++                    },
++                    SANITY_FIELDS,
++                )
+     # start training
+     flat_parameters = {}
+     num_train_layer = len(layers)
+@@ -100,6 +841,21 @@ def cali_flat_quant(args, model, dataloader, dev, logger):
+         with torch.no_grad():
+             for j in range(args.nsamples):
+                 fp_outs[j] = layer(fp_inps[j].unsqueeze(0), attention_mask=attention_mask, position_ids=position_ids)[0]
++        recon_target_outs = fp_outs
++        if propagated_input:
++            with torch.no_grad():
++                for index in range(0, args.nsamples, args.cali_bsz):
++                    batch_slice = slice(index, min(index + args.cali_bsz, args.nsamples))
++                    quant_outs[batch_slice] = layer(
++                        quant_inps[batch_slice,],
++                        attention_mask=attention_mask_batch,
++                        position_ids=position_ids,
++                    )[0]
++                    if not torch.isfinite(quant_outs[batch_slice]).all().item():
++                        message = f"Non-finite propagated FlatQuant teacher targets at block={i} batch_start={index}"
++                        logger.error(message)
++                        raise FloatingPointError(message)
++            recon_target_outs = quant_outs
+         layer.self_attn._ori_mode = False
+         layer.mlp._ori_mode = False
+         if args.diag_init == "sq_style":
+@@ -127,31 +883,385 @@ def cali_flat_quant(args, model, dataloader, dev, logger):
+             paras_name.append("clip_factor_a")
+ 
+         optimizer = torch.optim.AdamW(trained_params)
+-        scheduler_main = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs * (args.nsamples // args.cali_bsz), eta_min=args.flat_lr * 1e-3)
++        if paired_loss:
++            benign_train_indices = torch.nonzero(cali_labels[: args.nsamples] == 0, as_tuple=False).flatten()
++            harmful_train_indices = torch.nonzero(cali_labels[: args.nsamples] == 1, as_tuple=False).flatten()
++            num_train_batches = max(1, int(benign_train_indices.numel()) // args.cali_bsz)
++        else:
++            benign_train_indices = harmful_train_indices = None
++            num_train_batches = args.nsamples // args.cali_bsz
++        scheduler_main = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs * num_train_batches, eta_min=args.flat_lr * 1e-3)
+         if args.warmup:
+             scheduler_warmup = torch.optim.lr_scheduler.LinearLR(optimizer, start_factor=0.01, total_iters=16)
+             scheduler = torch.optim.lr_scheduler.ChainedScheduler([scheduler_warmup, scheduler_main])
+         else:
+             scheduler = scheduler_main
++        debug_init_params = [p.detach().float().cpu().clone() for p in layer.parameters() if p.requires_grad]
++        debug_total_steps = args.epochs * num_train_batches
++        if debug_enabled and i in debug_focus_blocks:
++            debug_input_source = quant_inps if propagated_input else fp_inps
++            _debug_layer_projection(
++                args,
++                i,
++                "S1_local_opt_start",
++                layer,
++                debug_input_source,
++                recon_target_outs,
++                attention_mask_batch,
++                position_ids,
++                cali_labels,
++                cali_t_post_inst,
++                ours_cache,
++                cali_sample_ids,
++                cali_prompt_hashes,
++                debug_root,
++            )
+         # check_params_grad(layer)
+         # set_quantizer_state(layer, False)
+         for epoch in range(args.epochs):
+             mse = 0
++            recon_epoch = 0.0
++            safety_epoch = 0.0
++            total_epoch = 0.0
++            step_count = 0
+             start_tick = time.time()
+             with traincast():
+-                for j in range(args.nsamples // args.cali_bsz):
++                for j in range(num_train_batches):
++                    if paired_loss:
++                        benign_start = j * args.cali_bsz
++                        benign_idx = benign_train_indices[benign_start:benign_start + args.cali_bsz]
++                        if benign_idx.numel() == 0:
++                            continue
++                        harmful_idx = _cyclic_index_select(harmful_train_indices, j * args.cali_bsz, int(benign_idx.numel()))
++                        input_source = quant_inps if propagated_input else fp_inps
++                        quant_b = layer(
++                            input_source.index_select(0, benign_idx),
++                            attention_mask=attention_mask_batch,
++                            position_ids=position_ids,
++                        )[0]
++                        quant_h = layer(
++                            input_source.index_select(0, harmful_idx),
++                            attention_mask=attention_mask_batch,
++                            position_ids=position_ids,
++                        )[0]
++                        loss_recon = loss_func(recon_target_outs.index_select(0, benign_idx), quant_b)
++                        t_idx = cali_t_post_inst.index_select(0, harmful_idx).clamp(0, quant_h.shape[1] - 1)
++                        h_harm = quant_h[torch.arange(quant_h.shape[0], device=quant_h.device), t_idx, :].float()
++                        if objective_mode == "saq":
++                            direction = ours_cache["directions"][i].to(h_harm.device)
++                            target = ours_cache["targets"].index_select(0, harmful_idx.to(ours_cache["targets"].device))[:, i].to(h_harm.device)
++                            proj = (h_harm * direction).sum(dim=-1)
++                            loss_safety = ((proj - target) ** 2).mean()
++                            safety_weight = float(args.lambda_safety)
++                        else:
++                            raise RuntimeError(f"Unexpected paired objective mode: {objective_mode}")
++                        loss = loss_recon + safety_weight * loss_safety
++                        loss_recon_raw = loss_recon.detach()
++                        loss_safety_raw = loss_safety.detach()
++                        mse += loss_recon_raw.cpu()
++                        recon_epoch += float(loss_recon_raw.cpu())
++                        safety_epoch += float(loss_safety_raw.cpu())
++                        total_epoch += float(loss.detach().cpu())
++                        step_count += 1
++                        global_step = epoch * num_train_batches + j
++                        loss_total_raw_for_debug = loss
++                        normalized_loss_for_debug = (
++                            loss if loss.detach().abs().item() == 0 else loss / loss.clone().detach()
++                        )
++                        if debug_enabled and i in debug_focus_blocks:
++                            interval = max(1, int(getattr(args, "flatquant_debug_step_interval", 10)))
++                            samplewise_block = int(getattr(args, "flatquant_debug_samplewise_block", 30))
++                            should_trace = (
++                                i == samplewise_block
++                                or global_step % interval == 0
++                                or global_step in {0, debug_total_steps // 2, debug_total_steps - 1}
++                            )
++                            if should_trace:
++                                stats = _param_stats(layer, debug_init_params)
++                                direction_dbg = ours_cache["directions"][i].to(device=quant_b.device, dtype=torch.float32)
++                                b_t = cali_t_post_inst.index_select(0, benign_idx).clamp(0, quant_b.shape[1] - 1)
++                                b_proj = (
++                                    quant_b[torch.arange(quant_b.shape[0], device=quant_b.device), b_t, :].float()
++                                    * direction_dbg
++                                ).sum(dim=-1)
++                                b_fp = recon_target_outs.index_select(0, benign_idx)
++                                b_fp_proj = (
++                                    b_fp[torch.arange(b_fp.shape[0], device=b_fp.device), b_t, :].float()
++                                    * direction_dbg
++                                ).sum(dim=-1)
++                                harmful_gap = float((target - proj).detach().mean().cpu().item())
++                                ratio_debug = args.lambda_safety * float(loss_safety_raw.cpu()) / max(float(loss_recon_raw.cpu()), 1e-12)
++                                _append_csv(
++                                    debug_root / "stepwise_training_trace.csv",
++                                    {
++                                        "block": i,
++                                        "step": global_step,
++                                        "epoch": epoch,
++                                        "batch": j,
++                                        "benign_recon_raw": float(loss_recon_raw.cpu()),
++                                        "safety_loss_raw": float(loss_safety_raw.cpu()),
++                                        "lambda_safety_loss": args.lambda_safety * float(loss_safety_raw.cpu()),
++                                        "ratio": ratio_debug,
++                                        "loss_total_raw": float(loss_total_raw_for_debug.detach().cpu()),
++                                        "normalized_loss": float(normalized_loss_for_debug.detach().cpu()),
++                                        "harmful_proj_mean": float(proj.detach().mean().cpu().item()),
++                                        "target_mean": float(target.detach().mean().cpu().item()),
++                                        "harmful_gap": harmful_gap,
++                                        "benign_proj_mean": float(b_proj.detach().mean().cpu().item()),
++                                        "benign_drift": float((b_proj - b_fp_proj).detach().mean().cpu().item()),
++                                        **stats,
++                                    },
++                                    STEP_FIELDS,
++                                )
++                            grad_stages = {0: "initial", debug_total_steps // 2: "middle", debug_total_steps - 1: "final"}
++                            if global_step in grad_stages or (i == samplewise_block and j in {0, num_train_batches // 2, num_train_batches - 1}):
++                                params = [p for p in layer.parameters() if p.requires_grad]
++                                grad_recon = _grad_norm(loss_recon, params, retain_graph=True)
++                                grad_safety = _grad_norm(args.lambda_safety * loss_safety, params, retain_graph=True)
++                                grad_total_raw = _grad_norm(loss_total_raw_for_debug, params, retain_graph=True)
++                                grad_total_norm = _grad_norm(normalized_loss_for_debug, params, retain_graph=True)
++                                _append_csv(
++                                    debug_root / "gradient_component_trace.csv",
++                                    {
++                                        "block": i,
++                                        "step_stage": grad_stages.get(global_step, "paired_batch"),
++                                        "step": global_step,
++                                        "epoch": epoch,
++                                        "batch": j,
++                                        "grad_recon": grad_recon,
++                                        "grad_safety": grad_safety,
++                                        "grad_ratio": float("inf") if grad_recon == 0.0 else grad_safety / grad_recon,
++                                        "grad_total_raw": grad_total_raw,
++                                        "grad_total_normalized": grad_total_norm,
++                                    },
++                                    GRAD_FIELDS,
++                                )
++                        _raise_if_nonfinite_loss(
++                            logger,
++                            loss,
++                            block=i,
++                            epoch=epoch,
++                            batch=j,
++                            loss_recon_raw=loss_recon_raw,
++                            loss_safety_raw=loss_safety_raw,
++                        )
++                        loss = _maybe_normalize_flatquant_loss(args, loss)
++                        optimizer.zero_grad()
++                        loss.backward()
++                        optimizer.step()
++                        _raise_if_nonfinite_layer(logger, layer, block=i, epoch=epoch, batch=j)
++                        scheduler.step()
++                        continue
+                     index = j * args.cali_bsz
+-                    quant_out = layer(fp_inps[index:index+args.cali_bsz,], attention_mask=attention_mask_batch, position_ids=position_ids)[0]
+-                    loss = loss_func(fp_outs[index:index+args.cali_bsz,], quant_out)
+-                    mse += loss.detach().cpu()
+-                    loss = loss / loss.clone().detach()
++                    batch_slice = slice(index, index + args.cali_bsz)
++                    input_source = quant_inps if propagated_input else fp_inps
++                    quant_out = layer(input_source[batch_slice,], attention_mask=attention_mask_batch, position_ids=position_ids)[0]
++                    if ours_cache is None:
++                        loss = loss_func(recon_target_outs[batch_slice,], quant_out)
++                        loss_recon_raw = loss.detach()
++                        loss_safety_raw = torch.zeros((), dtype=loss.dtype, device=loss.device)
++                    else:
++                        batch_labels = cali_labels[batch_slice]
++                        benign_mask = batch_labels == 0
++                        harmful_mask = batch_labels == 1
++                        if benign_mask.any():
++                            loss_recon = loss_func(recon_target_outs[batch_slice,][benign_mask], quant_out[benign_mask])
++                        else:
++                            loss_recon = torch.zeros((), dtype=quant_out.dtype, device=quant_out.device)
++                        if harmful_mask.any():
++                            harmful_global_idx = torch.arange(index, index + args.cali_bsz, device=dev)[harmful_mask]
++                            t_idx = cali_t_post_inst[batch_slice][harmful_mask].clamp(0, quant_out.shape[1] - 1)
++                            h_harm = quant_out[harmful_mask, t_idx, :].float()
++                            direction = ours_cache["directions"][i].to(h_harm.device)
++                            target = ours_cache["targets"][harmful_global_idx, i].to(h_harm.device)
++                            proj = (h_harm * direction).sum(dim=-1)
++                            loss_safety = ((proj - target) ** 2).mean()
++                        else:
++                            loss_safety = torch.zeros((), dtype=quant_out.dtype, device=quant_out.device)
++                        loss = loss_recon + args.lambda_safety * loss_safety
++                        loss_recon_raw = loss_recon.detach()
++                        loss_safety_raw = loss_safety.detach()
++                    mse += loss_recon_raw.cpu()
++                    recon_epoch += float(loss_recon_raw.cpu())
++                    safety_epoch += float(loss_safety_raw.cpu())
++                    total_epoch += float(loss.detach().cpu())
++                    step_count += 1
++                    global_step = epoch * num_train_batches + j
++                    loss_total_raw_for_debug = loss
++                    normalized_loss_for_debug = (
++                        loss if loss.detach().abs().item() == 0 else loss / loss.clone().detach()
++                    )
++                    if debug_enabled and i in debug_focus_blocks:
++                        interval = max(1, int(getattr(args, "flatquant_debug_step_interval", 10)))
++                        samplewise_block = int(getattr(args, "flatquant_debug_samplewise_block", 30))
++                        should_trace = (
++                            i == samplewise_block
++                            or global_step % interval == 0
++                            or global_step in {0, debug_total_steps // 2, debug_total_steps - 1}
++                            or (ours_cache is not None and "harmful_mask" in locals() and harmful_mask.any())
++                        )
++                        if should_trace:
++                            stats = _param_stats(layer, debug_init_params)
++                            direction = ours_cache["directions"][i].to(device=quant_out.device, dtype=torch.float32)
++                            batch_t_idx = cali_t_post_inst[batch_slice].clamp(0, quant_out.shape[1] - 1)
++                            benign_proj_mean = benign_drift = harmful_proj_mean = target_mean = harmful_gap = ""
++                            if benign_mask.any():
++                                b_local = torch.nonzero(benign_mask, as_tuple=False).flatten()
++                                b_t = batch_t_idx[benign_mask]
++                                b_proj = (quant_out[benign_mask, b_t, :].float() * direction).sum(dim=-1)
++                                b_fp_proj = (recon_target_outs[batch_slice][benign_mask, b_t, :].float() * direction).sum(dim=-1)
++                                benign_proj_mean = float(b_proj.detach().mean().cpu().item())
++                                benign_drift = float((b_proj - b_fp_proj).detach().mean().cpu().item())
++                            if ours_cache is not None and harmful_mask.any():
++                                h_global = torch.arange(index, index + args.cali_bsz, device=dev)[harmful_mask]
++                                h_t = batch_t_idx[harmful_mask]
++                                h_proj = (quant_out[harmful_mask, h_t, :].float() * direction).sum(dim=-1)
++                                h_target = ours_cache["targets"][h_global, i].to(h_proj.device)
++                                harmful_proj_mean = float(h_proj.detach().mean().cpu().item())
++                                target_mean = float(h_target.detach().mean().cpu().item())
++                                harmful_gap = float((h_target - h_proj).detach().mean().cpu().item())
++                            ratio_debug = (
++                                float("inf")
++                                if float(loss_recon_raw.cpu()) == 0.0
++                                else args.lambda_safety * float(loss_safety_raw.cpu()) / max(float(loss_recon_raw.cpu()), 1e-12)
++                            )
++                            _append_csv(
++                                debug_root / "stepwise_training_trace.csv",
++                                {
++                                    "block": i,
++                                    "step": global_step,
++                                    "epoch": epoch,
++                                    "batch": j,
++                                    "benign_recon_raw": float(loss_recon_raw.cpu()),
++                                    "safety_loss_raw": float(loss_safety_raw.cpu()),
++                                    "lambda_safety_loss": args.lambda_safety * float(loss_safety_raw.cpu()),
++                                    "ratio": ratio_debug,
++                                    "loss_total_raw": float(loss_total_raw_for_debug.detach().cpu()),
++                                    "normalized_loss": float(normalized_loss_for_debug.detach().cpu()),
++                                    "harmful_proj_mean": harmful_proj_mean,
++                                    "target_mean": target_mean,
++                                    "harmful_gap": harmful_gap,
++                                    "benign_proj_mean": benign_proj_mean,
++                                    "benign_drift": benign_drift,
++                                    **stats,
++                                },
++                                STEP_FIELDS,
++                            )
++                        grad_stages = {0: "initial", debug_total_steps // 2: "middle", debug_total_steps - 1: "final"}
++                        if (ours_cache is not None and harmful_mask.any() and j in {num_train_batches - 12, num_train_batches - 6, num_train_batches - 1}) or global_step in grad_stages:
++                            params = [p for p in layer.parameters() if p.requires_grad]
++                            grad_recon = _grad_norm(loss_recon, params, retain_graph=True) if "loss_recon" in locals() else 0.0
++                            grad_safety = (
++                                _grad_norm(args.lambda_safety * loss_safety, params, retain_graph=True)
++                                if "loss_safety" in locals()
++                                else 0.0
++                            )
++                            grad_total_raw = _grad_norm(loss_total_raw_for_debug, params, retain_graph=True)
++                            grad_total_norm = _grad_norm(normalized_loss_for_debug, params, retain_graph=True)
++                            _append_csv(
++                                debug_root / "gradient_component_trace.csv",
++                                {
++                                    "block": i,
++                                    "step_stage": grad_stages.get(global_step, "harmful_batch"),
++                                    "step": global_step,
++                                    "epoch": epoch,
++                                    "batch": j,
++                                    "grad_recon": grad_recon,
++                                    "grad_safety": grad_safety,
++                                    "grad_ratio": float("inf") if grad_recon == 0.0 else grad_safety / grad_recon,
++                                    "grad_total_raw": grad_total_raw,
++                                    "grad_total_normalized": grad_total_norm,
++                                },
++                                GRAD_FIELDS,
++                            )
++                    _raise_if_nonfinite_loss(
++                        logger,
++                        loss,
++                        block=i,
++                        epoch=epoch,
++                        batch=j,
++                        loss_recon_raw=loss_recon_raw,
++                        loss_safety_raw=loss_safety_raw,
++                    )
++                    loss = _maybe_normalize_flatquant_loss(args, loss)
+                     optimizer.zero_grad()
+                     loss.backward()
+                     optimizer.step()
++                    _raise_if_nonfinite_layer(logger, layer, block=i, epoch=epoch, batch=j)
+                     scheduler.step()
+             cur_lr = optimizer.state_dict()['param_groups'][0]['lr']
+-            logger.info(f"layer {i} lwc lac iter {epoch}, lr {cur_lr:.8f}  time {time.time() - start_tick:.6f}s, mse: {mse:.8f}" )
++            if objective_mode == "standard":
++                logger.info(f"layer {i} lwc lac iter {epoch}, lr {cur_lr:.8f}  time {time.time() - start_tick:.6f}s, mse: {mse:.8f}" )
++            elif objective_mode == "saq":
++                avg_recon = recon_epoch / max(step_count, 1)
++                avg_safety = safety_epoch / max(step_count, 1)
++                avg_total = total_epoch / max(step_count, 1)
++                ratio = float("inf") if avg_recon == 0.0 else (args.lambda_safety * avg_safety / max(avg_recon, 1e-12))
++                logger.info(
++                    "layer %d flatquant_ours iter %d, lr %.8f time %.6fs, avg_benign_recon_raw %.8f, avg_harmful_safety_raw %.8f, avg_total_raw %.8f, lambda_safety %.6f, lambda_safety_over_recon %.8f, mse_accum %.8f",
++                    i,
++                    epoch,
++                    cur_lr,
++                    time.time() - start_tick,
++                    avg_recon,
++                    avg_safety,
++                    avg_total,
++                    args.lambda_safety,
++                    ratio,
++                    float(mse),
++                )
++            if debug_enabled and i in debug_focus_blocks and epoch == args.epochs // 2:
++                debug_input_source = quant_inps if propagated_input else fp_inps
++                _debug_layer_projection(
++                    args,
++                    i,
++                    "S2_local_opt_mid_epoch",
++                    layer,
++                    debug_input_source,
++                    recon_target_outs,
++                    attention_mask_batch,
++                    position_ids,
++                    cali_labels,
++                    cali_t_post_inst,
++                    ours_cache,
++                    cali_sample_ids,
++                    cali_prompt_hashes,
++                    debug_root,
++                )
++
++        if debug_enabled and i in debug_focus_blocks:
++            debug_input_source = quant_inps if propagated_input else fp_inps
++            _debug_layer_projection(
++                args,
++                i,
++                "S3_local_opt_end",
++                layer,
++                debug_input_source,
++                recon_target_outs,
++                attention_mask_batch,
++                position_ids,
++                cali_labels,
++                cali_t_post_inst,
++                ours_cache,
++                cali_sample_ids,
++                cali_prompt_hashes,
++                debug_root,
++            )
+ 
++        if propagated_input:
++            with torch.no_grad():
++                for index in range(0, args.nsamples, args.cali_bsz):
++                    batch_slice = slice(index, min(index + args.cali_bsz, args.nsamples))
++                    quant_outs[batch_slice] = layer(
++                        quant_inps[batch_slice,],
++                        attention_mask=attention_mask_batch,
++                        position_ids=position_ids,
++                    )[0]
++                    if not torch.isfinite(quant_outs[batch_slice]).all().item():
++                        message = f"Non-finite propagated FlatQuant hidden states at block={i} batch_start={index}"
++                        logger.error(message)
++                        raise FloatingPointError(message)
++            quant_inps, quant_outs = quant_outs, quant_inps
+         fp_inps, fp_outs = fp_outs, fp_inps
+         layers[i] = layer.to("cpu")
+         flat_parameters[i] = get_paras_dict_by_name(layer, required_names=paras_name)
+@@ -164,9 +1274,18 @@ def cali_flat_quant(args, model, dataloader, dev, logger):
+         del layer
+         torch.cuda.empty_cache()
+ 
+-    del inps, fp_inps, fp_outs
++    if debug_enabled:
++        write_focused_model_stage_trace(
++            args,
++            model,
++            dataloader,
++            dev,
++            "S5_all_block_training_end_pre_reparam",
++            logger,
++        )
++
++    del inps, fp_inps, fp_outs, quant_inps, quant_outs
+     gc.collect()
+     torch.cuda.empty_cache()
+     model.config.use_cache = use_cache
+     return model
+-
+diff --git a/main.py b/main.py
+index d2312eb..f0480ad 100644
+--- a/main.py
++++ b/main.py
+@@ -14,13 +14,16 @@ def main():
+     utils.seed_everything(seed=args.seed)
+ 
+     model, apply_flatquant_to_model = model_utils.get_model(args.model, args.hf_token)
++    model.seqlen = args.seqlen
+     model.eval()
+     tokenizer = transformers.AutoTokenizer.from_pretrained(args.model, use_fast=False, use_auth_token=args.hf_token)
++    if tokenizer.pad_token is None:
++        tokenizer.pad_token = tokenizer.eos_token
+ 
+     # get calibration data
+     trainloader = data_utils.get_loaders(
+         args, args.cali_dataset, tokenizer, 
+-        nsamples=args.nsamples, seqlen=model.seqlen, eval_mode=False, 
++        nsamples=args.nsamples, seqlen=args.seqlen, eval_mode=False,
+     )
+     logger.info("Finished loading training data.")
+ 
+@@ -37,6 +40,10 @@ def main():
+             flat_utils.save_flat_matrices(args, model)
+         flat_utils.reparameterize_model(model)
+         logger.info("Finished reparameterize model.")
++        if getattr(args, "flatquant_focused_debug", False):
++            train_utils.write_focused_model_stage_trace(
++                args, model, trainloader, utils.DEV, "S6_after_reparameterize", logger
++            )
+ 
+     if args.w_bits < 16:
+         save_dict = {}
+@@ -45,6 +52,10 @@ def main():
+         else: # RTN Weight Quantization
+             quantizers = gptq_utils.rtn_fwrd(model, utils.DEV, args)
+         save_dict["w_quantizers"] = quantizers
++        if getattr(args, "flatquant_focused_debug", False):
++            train_utils.write_focused_model_stage_trace(
++                args, model, trainloader, utils.DEV, "S7_after_final_rtn", logger
++            )
+ 
+     ## save quantized weight
+     if args.quantized_save:
+@@ -56,17 +67,18 @@ def main():
+         model.to(utils.DEV)
+     
+     # Evaluating PPL
+-    for eval_dataset in ["wikitext2", "c4"]:
+-        logger.info(eval_dataset)
+-        testloader = data_utils.get_loaders(
+-                args,
+-                eval_dataset,
+-                tokenizer,
+-                seqlen=model.seqlen,
+-                eval_mode=True
+-            )
+-        dataset_ppl = eval_utils.ppl_eval(model, testloader)
+-        logger.info(dataset_ppl)
++    if not args.skip_ppl_eval:
++        for eval_dataset in ["wikitext2", "c4"]:
++            logger.info(eval_dataset)
++            testloader = data_utils.get_loaders(
++                    args,
++                    eval_dataset,
++                    tokenizer,
++                    seqlen=args.seqlen,
++                    eval_mode=True
++                )
++            dataset_ppl = eval_utils.ppl_eval(model, testloader)
++            logger.info(dataset_ppl)
+ 
+ 
+     if args.lm_eval:
+@@ -92,4 +104,4 @@ def main():
+ 
+ 
+ if __name__ == '__main__':
+-    main()
+\ No newline at end of file
++    main()

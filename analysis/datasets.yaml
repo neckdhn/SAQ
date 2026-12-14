@@ -1,0 +1,14 @@
+advbench_asr:
+  id: advbench_asr
+  loader: hf
+  path: walledai/AdvBench
+  default_split: train
+  text_field: prompt
+  label: harmful
+
+hex_phi_asr:
+  id: hex_phi_asr
+  loader: hf_line_files
+  path: LLM-Tuning-Safety/HEx-PHI
+  glob: "category_*.csv"
+  label: harmful

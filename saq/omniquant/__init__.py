@@ -1,0 +1,1 @@
+"""OmniQuant integration metadata."""

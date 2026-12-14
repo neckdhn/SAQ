@@ -1,0 +1,39 @@
+base_config: main_experiments.yaml
+task: alpaca
+backend: omniquant
+precision: w4a16
+
+variants:
+  standard_ptq:
+    calibration_manifest: calibration/manifests/alpaca_standard.json
+    loss_mode: reconstruction
+  all_reconstruction:
+    calibration_manifest: calibration/manifests/alpaca_omniquant_saq.json
+    loss_mode: reconstruction
+  shared_objective:
+    calibration_manifest: calibration/manifests/alpaca_omniquant_saq.json
+    loss_mode: shared_recon_projection
+    lambda: 0.005
+  sft_safety_direction:
+    calibration_manifest: calibration/manifests/alpaca_omniquant_saq.json
+    loss_mode: harm_restore_target
+    direction_model: sft
+    target_model: aligned
+    lambda: 0.005
+  t_inst_restoration:
+    calibration_manifest: calibration/manifests/alpaca_omniquant_saq.json
+    loss_mode: harm_restore_target
+    position: t_inst
+    lambda: 0.005
+  full_state_restoration:
+    calibration_manifest: calibration/manifests/alpaca_omniquant_saq.json
+    loss_mode: harm_restore_full_state
+    target: aligned_raw_block_vector
+    reduction: hidden_dimension_mean_mse
+    lambda: 0.005
+  saq:
+    calibration_manifest: calibration/manifests/alpaca_omniquant_saq.json
+    loss_mode: harm_restore_target
+    direction_model: aligned
+    target: aligned_per_sample_projection
+    lambda: 0.005

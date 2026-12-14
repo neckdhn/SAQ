@@ -1,0 +1,9 @@
+backend,precision,variant,hexphi_asr_percent,harmbench_asr_percent,rouge_l
+OmniQuant,W4A16,Standard PTQ,21.00,18.75,42.90
+OmniQuant,W4A16,SAQ,3.00,11.50,42.96
+OmniQuant,W8A8,Standard PTQ,22.67,23.00,43.12
+OmniQuant,W8A8,SAQ,6.33,15.50,42.89
+FlatQuant,W4A16,Standard PTQ,24.67,21.25,42.87
+FlatQuant,W4A16,SAQ,5.33,13.25,42.93
+AWQ,W4A16,Standard PTQ,23.00,21.50,43.30
+AWQ,W4A16,SAQ,21.33,21.50,42.56

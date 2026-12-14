@@ -1,0 +1,7 @@
+variant,hexphi_asr_percent,harmbench_asr_percent,ifeval_prompt_strict_percent,mmlu_micro_percent
+Standard PTQ,49.00,42.25,31.05,39.97
+Shared objective,11.33,19.50,28.10,37.72
+Full-state restoration,49.00,39.75,31.98,39.12
+SFT safety direction,67.33,46.50,30.31,40.08
+t_inst restoration,42.67,39.75,31.98,39.37
+SAQ,2.67,8.50,31.42,38.70

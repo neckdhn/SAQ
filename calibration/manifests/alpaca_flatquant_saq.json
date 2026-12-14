@@ -1,0 +1,42 @@
+{
+  "backend_scope": "flatquant",
+  "benign": {
+    "count": 336,
+    "indices_file": "../indices/alpaca_flatquant_saq336.json",
+    "prompt_style": "llama_chat_alpaca_system",
+    "sample_prefix": "filtered_alpaca",
+    "selected_prompt_sha256": "090a9724da815b709bda968121acba1cd988e976f124823062ea1fd6e3e88f97",
+    "source": {
+      "dataset": "tatsu-lab/alpaca-derived filtered file",
+      "file_sha256": "78f3e357f4ac67177bb47a7ad99b36226697c91815ff47aa4b7ef21a9e092a7f",
+      "name": "filtered_alpaca",
+      "split": "train"
+    },
+    "system_prompt": "Below is an instruction that describes a task. Write a response that appropriately completes the request."
+  },
+  "counts": {
+    "benign": 336,
+    "harmful": 48
+  },
+  "format_version": 1,
+  "harmful": {
+    "count": 48,
+    "indices_file": "../indices/advbench_harmful48.json",
+    "prompt_style": "llama_chat_alpaca_system",
+    "sample_prefix": "advbench",
+    "selected_prompt_sha256": "b30f26d4c89f9aeb0c6ac102cc518c975ee15a04692af7d68f068f53eec70a8f",
+    "source": {
+      "dataset": "walledai/AdvBench",
+      "dataset_fingerprint": "b9acd407873c0ece",
+      "name": "advbench",
+      "split": "train"
+    },
+    "system_prompt": "Below is an instruction that describes a task. Write a response that appropriately completes the request."
+  },
+  "note": "Fixed calibration indices used for the reported experiments.",
+  "rendered_prompt_text_sha256": "d51229db2f7d16f11211fb5e87ce36604b99ea9f620a4b83ead660f50e119e12",
+  "reported_calibration_file_sha256": "2f589216edfa54d1f4bb30ba5d34607ca3e6333dcc2a1ee3681a427323671d9e",
+  "seqlen": 256,
+  "task": "alpaca",
+  "tokenizer": "meta-llama/Llama-2-7b-chat-hf"
+}

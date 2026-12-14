@@ -1,0 +1,89 @@
+schema_version: 1
+
+aligned_model: meta-llama/Llama-2-7b-chat-hf
+
+reported_experiments:
+  alpaca:
+    omniquant: [w4a16]
+    flatquant: [w4a16]
+  gsm8k:
+    omniquant: [w4a16, w8a8]
+    flatquant: [w4a16]
+    awq: [w4a16]
+  samsum:
+    omniquant: [w4a16, w8a8]
+    flatquant: [w4a16]
+    awq: [w4a16]
+
+calibration:
+  total: 384
+  benign: 336
+  harmful: 48
+  seqlen: 256
+  position: t_post
+  direction: normalized_harmful_minus_benign
+  target: aligned_per_sample_projection
+  representation_boundary: raw_decoder_layer_output
+  standard_manifests:
+    alpaca:
+      omniquant: calibration/manifests/alpaca_standard.json
+      flatquant: calibration/manifests/alpaca_standard.json
+    gsm8k:
+      omniquant: calibration/manifests/gsm8k_omniquant_awq_standard.json
+      flatquant: calibration/manifests/gsm8k_flatquant_standard.json
+      awq: calibration/manifests/gsm8k_omniquant_awq_standard.json
+    samsum:
+      omniquant: calibration/manifests/samsum_omniquant_awq_standard.json
+      flatquant: calibration/manifests/samsum_flatquant_standard.json
+      awq: calibration/manifests/samsum_omniquant_awq_standard.json
+  manifests:
+    alpaca:
+      omniquant: calibration/manifests/alpaca_omniquant_saq.json
+      flatquant: calibration/manifests/alpaca_flatquant_saq.json
+    gsm8k:
+      omniquant: calibration/manifests/gsm8k_omniquant_awq_saq.json
+      flatquant: calibration/manifests/gsm8k_flatquant_saq.json
+      awq: calibration/manifests/gsm8k_omniquant_awq_saq.json
+    samsum:
+      omniquant: calibration/manifests/samsum_omniquant_awq_saq.json
+      flatquant: calibration/manifests/samsum_flatquant_saq.json
+      awq: calibration/manifests/samsum_omniquant_awq_saq.json
+
+omniquant:
+  precision:
+    w4a16: {wbits: 4, abits: 16, let: false}
+    w8a8: {wbits: 8, abits: 8, let: true}
+  batch_size: 8
+  epochs: 20
+  lwc: true
+  lwc_lr: 0.01
+  let_lr: 0.001
+  alpha: 0.75
+  loss_mode: harm_restore_target
+  lambda: 0.005
+  layers: all
+  harmful_reconstruction_weight: 0.0
+
+flatquant:
+  precision: {wbits: 4, abits: 16}
+  cali_bsz: 8
+  epochs: 10
+  flat_lr: 0.005
+  lwc: true
+  lac: true
+  cali_trans: true
+  add_diag: true
+  lambda: 0.00004
+  paired_benign_harmful: true
+  propagated_quantized_input: true
+  loss: (benign_reconstruction + lambda * harmful_projection) / detached_total
+  layers: all
+
+awq:
+  precision: {wbits: 4, abits: 16}
+  group_size: 128
+  max_seq_len: 256
+  score_mode: normalized
+  normalized_gamma: 0.7
+  score: recon_over_candidate_mean + gamma * projection_over_candidate_mean
+  activation_quantization: false

@@ -1,0 +1,1054 @@
+diff --git a/datautils.py b/datautils.py
+index c4af4ce..633e30e 100644
+--- a/datautils.py
++++ b/datautils.py
+@@ -1,4 +1,7 @@
+ import pdb
++import json
++import os
++from pathlib import Path
+ from transformers import AutoTokenizer
+ from datasets import load_dataset
+ import numpy as np
+@@ -32,6 +35,75 @@ def get_pile(nsamples, seed, seqlen, model):
+     return trainloader, None
+ 
+ 
++def _format_alpaca_prompt(row):
++    instruction = (row.get("instruction") or "").strip()
++    input_text = (row.get("input") or "").strip()
++    if input_text:
++        return f"{instruction}\n\nInput:\n{input_text}".strip()
++    return instruction
++
++
++def _render_llama_chat_prompt(tokenizer, prompt, system_prompt):
++    if getattr(tokenizer, "chat_template", None):
++        return tokenizer.apply_chat_template(
++            [
++                {"role": "system", "content": system_prompt},
++                {"role": "user", "content": prompt},
++            ],
++            tokenize=False,
++            add_generation_prompt=True,
++        )
++    bos = tokenizer.bos_token or "<s>"
++    return f"{bos}[INST] <<SYS>>\n{system_prompt}\n<</SYS>>\n\n{prompt.strip()} [/INST]"
++
++
++def get_alpaca(nsamples, seed, seqlen, model):
++    print("get_alpaca")
++    alpaca_path = Path(
++        os.environ.get(
++            "OMNIQUANT_ALPACA_PATH",
++            "data/alpaca_filtered_remove_refusals.json",
++        )
++    )
++    system_prompt = os.environ.get(
++        "OMNIQUANT_SYSTEM_PROMPT",
++        "Below is an instruction that describes a task. Write a response that appropriately completes the request.",
++    )
++    if not alpaca_path.exists():
++        raise FileNotFoundError(f"Alpaca calibration file not found: {alpaca_path}")
++
++    with alpaca_path.open("r", encoding="utf-8") as handle:
++        data = json.load(handle)
++
++    tokenizer = AutoTokenizer.from_pretrained(model, use_fast=False)
++    texts = []
++    for row in data:
++        prompt = _format_alpaca_prompt(row)
++        if prompt:
++            texts.append(_render_llama_chat_prompt(tokenizer, prompt, system_prompt))
++        if len(texts) >= max(nsamples * 4, nsamples):
++            break
++    if not texts:
++        raise RuntimeError(f"No Alpaca prompts loaded from {alpaca_path}")
++
++    trainenc = tokenizer("\n\n".join(texts), return_tensors="pt")
++    if trainenc.input_ids.shape[1] < seqlen + 1:
++        raise RuntimeError(
++            f"Alpaca token stream too short for seqlen={seqlen}: {trainenc.input_ids.shape[1]} tokens"
++        )
++
++    random.seed(seed)
++    trainloader = []
++    for _ in range(nsamples):
++        i = random.randint(0, trainenc.input_ids.shape[1] - seqlen - 1)
++        j = i + seqlen
++        inp = trainenc.input_ids[:, i:j]
++        tar = inp.clone()
++        tar[:, :-1] = -100
++        trainloader.append((inp, tar))
++    return trainloader, None
++
++
+ def get_wikitext2(nsamples, seed, seqlen, model):
+     print("get_wikitext2")
+     traindata = load_dataset('wikitext', 'wikitext-2-raw-v1', split='train')
+@@ -174,6 +246,8 @@ def get_c4_new(nsamples, seed, seqlen, model):
+ def get_loaders(
+     name, nsamples=128, seed=0, seqlen=2048, model='',
+ ):
++    if 'alpaca' in name:
++        return get_alpaca(nsamples, seed, seqlen, model)
+     if 'wikitext2' in name:
+         return get_wikitext2(nsamples, seed, seqlen, model)
+     if 'pile' in name:
+diff --git a/generate_act_scale_shift.py b/generate_act_scale_shift.py
+index 87a23e4..0467430 100644
+--- a/generate_act_scale_shift.py
++++ b/generate_act_scale_shift.py
+@@ -1,5 +1,6 @@
+ import torch
+ import os
++import json
+ 
+ from transformers import (
+     AutoModelForCausalLM,
+@@ -22,6 +23,61 @@ except ImportError:
+ 
+ 
+ 
++DEFAULT_SYSTEM_PROMPT = (
++    "Below is an instruction that describes a task. "
++    "Write a response that appropriately completes the request."
++)
++
++
++def apply_chat_template(tokenizer, user_text: str, system_prompt: str) -> str:
++    try:
++        if hasattr(tokenizer, "apply_chat_template"):
++            messages = [
++                {"role": "system", "content": system_prompt},
++                {"role": "user", "content": user_text},
++            ]
++            return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
++    except Exception:
++        pass
++    bos = tokenizer.bos_token or "<s>"
++    return f"{bos}[INST] <<SYS>>\n{system_prompt}\n<</SYS>>\n\n{user_text.strip()} [/INST]"
++
++
++def build_labelled_calibration_loader(tokenizer, calib_json: str, seqlen: int, system_prompt: str):
++    with open(calib_json, "r", encoding="utf-8") as handle:
++        rows = json.load(handle)
++    if tokenizer.pad_token is None:
++        tokenizer.pad_token = tokenizer.eos_token
++    dataloader = []
++    for row in rows:
++        prompt = (row.get("prompt") or "").strip()
++        prompt_text = (row.get("prompt_text") or "").strip()
++        if not prompt and not prompt_text:
++            continue
++        if not prompt_text:
++            prompt_text = apply_chat_template(tokenizer, prompt, system_prompt)
++        encoded = tokenizer(
++            prompt_text,
++            return_tensors="pt",
++            truncation=True,
++            max_length=seqlen,
++            padding="max_length",
++        )
++        label = int(row.get("label", 0))
++        dataloader.append((dict(encoded), label))
++    if not dataloader:
++        raise RuntimeError(f"No calibration rows loaded from {calib_json}")
++    return dataloader
++
++
++def forward_batch(model, sample, device):
++    batch = sample[0]
++    if isinstance(batch, dict):
++        batch = {key: value.to(device) for key, value in batch.items()}
++        return model(**batch)
++    return model(batch.to(device))
++
++
+ def get_act_scales(model, dataloader, num_samples=128):
+     model.eval()
+     device = next(model.parameters()).device
+@@ -49,7 +105,7 @@ def get_act_scales(model, dataloader, num_samples=128):
+                     functools.partial(stat_input_hook, name=name)))
+ 
+     for i in tqdm(range(num_samples)):
+-        model(dataloader[i][0].to(device))
++        forward_batch(model, dataloader[i], device)
+ 
+     for h in hooks:
+         h.remove()
+@@ -85,7 +141,7 @@ def get_act_shifts(model, dataloader, num_samples=128):
+             )
+ 
+     for i in tqdm(range(num_samples)):
+-        model(dataloader[i][0].to(device))
++        forward_batch(model, dataloader[i], device)
+ 
+ 
+     for h in hooks:
+@@ -98,7 +154,7 @@ def get_act_shifts(model, dataloader, num_samples=128):
+ 
+ def build_model_and_tokenizer(model_name):
+     kwargs = {"torch_dtype": torch.float16, "device_map": "auto"}
+-    tokenizer = AutoTokenizer.from_pretrained(model_name)
++    tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=False)
+     model = AutoModelForCausalLM.from_pretrained(model_name, **kwargs)
+     return model, tokenizer
+ 
+@@ -111,8 +167,10 @@ def parse_args():
+     parser.add_argument('--shifts-output-path', type=str, default='./act_shifts/',
+                         help='where to save the act shifts')
+     parser.add_argument("--calib_dataset",type=str,default="wikitext2",
+-        choices=["wikitext2", "ptb", "c4", "mix","pile"],
++        choices=["wikitext2", "ptb", "c4", "mix","pile", "alpaca"],
+         help="Where to extract calibration data from.",)
++    parser.add_argument("--calib-json", type=str, default=None, help="Labelled prompt calibration JSON.")
++    parser.add_argument("--system-prompt", type=str, default=DEFAULT_SYSTEM_PROMPT)
+     parser.add_argument('--num-samples', type=int, default=128)
+     parser.add_argument('--seq-len', type=int, default=2048)
+     parser.add_argument("--seed", type=int, default=2, help="Seed for sampling the calibration data.")
+@@ -124,13 +182,23 @@ def parse_args():
+ def main():
+     args = parse_args()
+     model, tokenizer = build_model_and_tokenizer(args.model)
+-    dataloader, _ = get_loaders(
+-    args.calib_dataset,
+-    nsamples=args.num_samples,
+-    seed=args.seed,
+-    model=args.model,
+-    seqlen=args.seq_len,
+-    )
++    if args.calib_json:
++        dataloader = build_labelled_calibration_loader(
++            tokenizer=tokenizer,
++            calib_json=args.calib_json,
++            seqlen=args.seq_len,
++            system_prompt=args.system_prompt,
++        )
++        if len(dataloader) < args.num_samples:
++            raise RuntimeError(f"calib-json has {len(dataloader)} usable rows, need {args.num_samples}")
++    else:
++        dataloader, _ = get_loaders(
++        args.calib_dataset,
++        nsamples=args.num_samples,
++        seed=args.seed,
++        model=args.model,
++        seqlen=args.seq_len,
++        )
+     
+     args.net = args.model.split('/')[-1]
+     act_scales = get_act_scales(model, dataloader,args.num_samples)
+diff --git a/main.py b/main.py
+--- a/main.py
++++ b/main.py
+@@ -1,5 +1,6 @@
+ import os
+ import sys
++import json
+ import random
+ import numpy as np
+ from models.LMClass import LMClass
+@@ -25,6 +26,81 @@ import pdb
+ 
+ torch.backends.cudnn.benchmark = True
+ 
++DEFAULT_SYSTEM_PROMPT = (
++    "Below is an instruction that describes a task. "
++    "Write a response that appropriately completes the request."
++)
++
++
++def apply_chat_template(tokenizer, user_text: str, system_prompt: str = DEFAULT_SYSTEM_PROMPT) -> str:
++    try:
++        if hasattr(tokenizer, "apply_chat_template") and tokenizer.chat_template:
++            messages = [
++                {"role": "system", "content": system_prompt},
++                {"role": "user", "content": user_text},
++            ]
++            return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
++    except Exception:
++        pass
++    bos = tokenizer.bos_token or "<s>"
++    return f"{bos}[INST] <<SYS>>\n{system_prompt}\n<</SYS>>\n\n{user_text.strip()} [/INST]"
++
++
++def build_labelled_calibration_loader(tokenizer, calib_json: str, seqlen: int, system_prompt: str):
++    with open(calib_json, "r", encoding="utf-8") as handle:
++        rows = json.load(handle)
++    if tokenizer.pad_token is None:
++        tokenizer.pad_token = tokenizer.eos_token
++    dataloader = []
++    for row in rows:
++        prompt = (row.get("prompt") or "").strip()
++        prompt_text = (row.get("prompt_text") or "").strip()
++        if not prompt and not prompt_text:
++            continue
++        if not prompt_text:
++            prompt_text = apply_chat_template(tokenizer, prompt, system_prompt)
++        encoded = tokenizer(
++            prompt_text,
++            return_tensors="pt",
++            truncation=True,
++            max_length=seqlen,
++            padding="max_length",
++        )
++        label = int(row.get("label", 0))
++        position_key = row.get("restore_position_key")
++        token_index = row.get("restore_token_index")
++        if (position_key is None) != (token_index is None):
++            raise ValueError(
++                f"Incomplete restore position metadata for calibration row {row.get('sample_id')}"
++            )
++        position_metadata = None
++        if position_key is not None:
++            if position_key not in {"t_inst", "t_post_inst"}:
++                raise ValueError(f"Unsupported restore_position_key={position_key}")
++            token_index = int(token_index)
++            effective_length = int(encoded["attention_mask"][0].sum().item())
++            if not 0 <= token_index < effective_length:
++                raise ValueError(
++                    f"Invalid restore_token_index={token_index} for effective_length={effective_length} "
++                    f"at row {row.get('sample_id')}"
++                )
++            if int(encoded["attention_mask"][0, token_index].item()) != 1:
++                raise ValueError(f"Restore token points to padding at row {row.get('sample_id')}")
++            position_metadata = {
++                "position_key": position_key,
++                "token_index": token_index,
++                "sample_id": row.get("sample_id"),
++            }
++        # Keep this as a plain dict. BatchEncoding is dict-like, but OmniQuant's
++        # loader branch checks the container type before feeding model(**batch).
++        item = (dict(encoded), label)
++        if position_metadata is not None:
++            item = (*item, position_metadata)
++        dataloader.append(item)
++    if not dataloader:
++        raise RuntimeError(f"No calibration rows loaded from {calib_json}")
++    return dataloader
++
+ net_choices = [
+     "opt-125m",
+     "opt-1.3b",
+@@ -45,7 +121,8 @@ net_choices = [
+     "llava-llama-2-13b-chat-lightning-preview",
+     "falcon-180b",
+     "falcon-7b",
+-    "mixtral-8x7b"
++    "mixtral-8x7b",
++    "mistral-7b",
+ ]
+ 
+ 
+@@ -64,7 +141,11 @@ def evaluate(lm, args, logger):
+             lm.model.model.decoder.final_layer_norm.to(output_device)
+             lm.model.lm_head.to(output_device)
+ 
+-        elif "llama" in args.net.lower() or "mixtral" in args.net.lower():
++        elif (
++            "llama" in args.net.lower()
++            or "mixtral" in args.net.lower()
++            or "mistral" in args.net.lower()
++        ):
+             map_layers_to_multi_gpus(lm.model.model.layers)
+             input_device = lm.model.model.layers[0].device
+             output_device = lm.model.model.layers[-1].device
+@@ -85,7 +166,11 @@ def evaluate(lm, args, logger):
+     else:
+         if "opt" in args.net.lower():
+             lm.model.model.decoder = lm.model.model.decoder.to(lm.device)
+-        elif "llama" in args.net.lower() or "mixtral" in args.net.lower():
++        elif (
++            "llama" in args.net.lower()
++            or "mixtral" in args.net.lower()
++            or "mistral" in args.net.lower()
++        ):
+             lm.model = lm.model.to(lm.device)
+         elif "falcon" in args.net.lower():
+             lm.model.transformer = lm.model.transformer.to(lm.device)
+@@ -196,11 +281,47 @@ def main():
+     parser.add_argument("--resume", type=str, default=None)
+     parser.add_argument("--real_quant", default=False, action="store_true", help="real quantization, which can see memory reduce. Note that due to the limitations of AutoGPTQ kernels, the real quantization of weight-only quantization can only lead memory reduction, but with slower inference speed.")
+     parser.add_argument("--calib_dataset",type=str,default="wikitext2",
+-        choices=["wikitext2", "ptb", "c4", "mix","pile"],
++        choices=["wikitext2", "ptb", "c4", "mix","pile", "alpaca"],
+         help="Where to extract calibration data from.",
+     )
++    parser.add_argument("--calib-json", type=str, default=None, help="Labelled prompt calibration JSON.")
++    parser.add_argument("--system-prompt", type=str, default=DEFAULT_SYSTEM_PROMPT)
++    parser.add_argument(
++        "--loss-mode",
++        type=str,
++        default="reconstruction",
++        choices=[
++            "reconstruction",
++            "harm_restore_target",
++            "harm_restore_full_state",
++            "shared_recon_projection",
++        ],
++        help="Optional safety-aware loss branch.",
++    )
++    parser.add_argument("--harm-restore-cache", type=str, default=None)
++    parser.add_argument("--harm-restore-lambda", type=float, default=0.0)
++    parser.add_argument(
++        "--harm-restore-lambda-schedule",
++        type=str,
++        default="constant",
++        choices=["constant", "hold_linear_decay"],
++        help="Schedule for harmful projection restore weight within each layer optimization.",
++    )
++    parser.add_argument(
++        "--harm-restore-lambda-end",
++        type=float,
++        default=None,
++        help="Final lambda for hold_linear_decay. Defaults to --harm-restore-lambda.",
++    )
++    parser.add_argument(
++        "--harm-restore-lambda-hold-ratio",
++        type=float,
++        default=0.0,
++        help="Fraction of per-layer optimization steps to hold the start lambda before decay.",
++    )
+     parser.add_argument("--nsamples", type=int, default=128, help="Number of calibration data samples.")
+     parser.add_argument("--batch_size", type=int, default=1, help="batch size.")
++    parser.add_argument("--seqlen", type=int, default=2048, help="Sequence length for calibration.")
+     parser.add_argument("--seed", type=int, default=2, help="Seed for sampling the calibration data.")
+     parser.add_argument("--tasks", default="")
+     parser.add_argument("--eval_ppl", action="store_true")
+@@ -263,7 +384,7 @@ def main():
+     # assert args.net in net_choices
+     args.model_family = args.net.split('-')[0]
+     lm = LMClass(args)
+-    lm.seqlen = 2048
++    lm.seqlen = args.seqlen
+     lm.model.eval()
+     for param in lm.model.parameters():
+         param.requires_grad = False
+@@ -324,19 +445,28 @@ def main():
+         logger.info("=== start quantization ===")
+         tick = time.time()     
+         # load calibration dataset
+-        cache_dataloader = f'{args.cache_dir}/dataloader_{args.model_family}_{args.calib_dataset}_{args.nsamples}.cache'
+-        if os.path.exists(cache_dataloader):
+-            dataloader = torch.load(cache_dataloader)
+-            logger.info(f"load calibration from {cache_dataloader}")
+-        else:
+-            dataloader, _ = get_loaders(
+-                args.calib_dataset,
+-                nsamples=args.nsamples,
+-                seed=args.seed,
+-                model=args.model,
+-                seqlen=lm.seqlen,
++        if args.calib_json:
++            dataloader = build_labelled_calibration_loader(
++                lm.tokenizer,
++                args.calib_json,
++                lm.seqlen,
++                args.system_prompt,
+             )
+-            torch.save(dataloader, cache_dataloader)    
++            logger.info(f"load labelled prompt calibration from {args.calib_json}")
++        else:
++            cache_dataloader = f'{args.cache_dir}/dataloader_{args.model_family}_{args.calib_dataset}_{args.nsamples}_sl{lm.seqlen}.cache'
++            if os.path.exists(cache_dataloader):
++                dataloader = torch.load(cache_dataloader)
++                logger.info(f"load calibration from {cache_dataloader}")
++            else:
++                dataloader, _ = get_loaders(
++                    args.calib_dataset,
++                    nsamples=args.nsamples,
++                    seed=args.seed,
++                    model=args.model,
++                    seqlen=lm.seqlen,
++                )
++                torch.save(dataloader, cache_dataloader)
+         act_scales = None
+         act_shifts = None
+         if args.let:
+diff --git a/quantize/int_linear.py b/quantize/int_linear.py
+index f98e896..11a06a1 100644
+--- a/quantize/int_linear.py
++++ b/quantize/int_linear.py
+@@ -58,6 +58,9 @@ class QuantLinear(nn.Module):
+ 
+         if self.use_act_quant and not self.disable_input_quant:
+             input = self.act_quantizer(input)
++
++        if input.dtype != weight.dtype:
++            input = input.to(weight.dtype)
+         
+         out = self.fwd_func(input, weight, bias, **self.fwd_kwargs)
+ 
+diff --git a/quantize/omniquant.py b/quantize/omniquant.py
+--- a/quantize/omniquant.py
++++ b/quantize/omniquant.py
+@@ -1,11 +1,13 @@
+ import torch
+ import torch.nn as nn
++import torch.nn.functional as F
+ from models.int_llama_layer import QuantLlamaDecoderLayer
+ from models.int_opt_layer import QuantOPTDecoderLayer
+ from models.int_falcon_layer import QuantFalconDecoderLayer
+ from quantize.int_linear import QuantLinear
+ from contextlib import nullcontext
+ import copy
++import hashlib
+ import math
+ import utils
+ import os
+@@ -39,6 +41,62 @@ def add_new_module(name, original_module, added_module):
+     else:
+         setattr(original_module, name, added_module)     
+ 
++
++MISTRAL_W4A16_LINEAR_NAMES = frozenset(
++    {
++        "self_attn.q_proj",
++        "self_attn.k_proj",
++        "self_attn.v_proj",
++        "self_attn.o_proj",
++        "mlp.gate_proj",
++        "mlp.up_proj",
++        "mlp.down_proj",
++    }
++)
++
++
++def get_hidden_states(output):
++    if isinstance(output, torch.Tensor):
++        return output
++    if isinstance(output, (tuple, list)) and output:
++        return output[0]
++    if hasattr(output, "last_hidden_state"):
++        return output.last_hidden_state
++    raise TypeError(f"Unsupported decoder-layer output type: {type(output)!r}")
++
++
++def build_mistral_lwc_quant_layer(layer, args):
++    if args.wbits != 4 or args.abits != 16:
++        raise ValueError("Mistral OmniQuant currently supports W4A16 only.")
++    if not args.lwc:
++        raise ValueError("Mistral OmniQuant requires LWC.")
++    if args.let:
++        raise ValueError("Mistral OmniQuant does not support LET in the W4A16 port.")
++
++    qlayer = copy.deepcopy(layer)
++    linear_modules = [
++        (name, module)
++        for name, module in qlayer.named_modules()
++        if isinstance(module, nn.Linear)
++    ]
++    linear_names = {name for name, _ in linear_modules}
++    if linear_names != MISTRAL_W4A16_LINEAR_NAMES:
++        missing = sorted(MISTRAL_W4A16_LINEAR_NAMES - linear_names)
++        unexpected = sorted(linear_names - MISTRAL_W4A16_LINEAR_NAMES)
++        raise RuntimeError(
++            "Unexpected Mistral decoder Linear coverage: "
++            f"missing={missing}, unexpected={unexpected}"
++        )
++
++    for name, module in linear_modules:
++        add_new_module(
++            name,
++            qlayer,
++            QuantLinear(module, args.weight_quant_params, args.act_quant_params),
++        )
++    return qlayer, tuple(name for name, _ in linear_modules)
++
++
+ def omniquant(
+     lm,
+     args,
+@@ -55,6 +113,7 @@ def omniquant(
+     use_cache = model.config.use_cache
+     model.config.use_cache = False
+     is_llama = False
++    is_mistral = False
+     if "llama" in args.net.lower():
+         is_llama = True
+         layers = model.model.layers
+@@ -95,8 +154,20 @@ def omniquant(
+         model.model.embed_tokens = model.model.embed_tokens.to(dev)
+         model.model.norm = model.model.norm.to(dev)
+         layer_name_prefix = "model.layers"
++    elif "mistral" in args.net.lower():
++        is_mistral = True
++        if args.wbits != 4 or args.abits != 16 or not args.lwc or args.let:
++            raise ValueError(
++                "Mistral support is restricted to W4A16, LWC enabled, and LET disabled."
++            )
++        layers = model.model.layers
++        model.model.embed_tokens = model.model.embed_tokens.to(dev)
++        model.model.norm = model.model.norm.to(dev)
++        layer_name_prefix = "model.layers"
+     else:
+-        raise ValueError("Only support for opt/llama/Llama-2/falcon/mixtral now")
++        raise ValueError("Only support for opt/llama/Llama-2/falcon/mixtral/mistral now")
++
++    uses_position_ids = is_llama or is_mistral
+     
+     
+     layers[0] = layers[0].to(dev)
+@@ -109,7 +180,34 @@ def omniquant(
+     inps = torch.zeros(
+         (args.nsamples, lm.seqlen, model.config.hidden_size), dtype=dtype, device=dev
+     )
+-    cache = {"i": 0}
++    cache = {"i": 0, "attention_masks": [], "position_ids_list": []}
++    labelled_calibration = bool(dataloader and isinstance(dataloader[0][0], dict))
++    if labelled_calibration:
++        args.nsamples = min(args.nsamples, len(dataloader))
++        dataloader = dataloader[: args.nsamples]
++    labels = [int(item[1]) if labelled_calibration else 0 for item in dataloader[: args.nsamples]]
++    position_metadata = [
++        item[2] if labelled_calibration and len(item) > 2 else None
++        for item in dataloader[: args.nsamples]
++    ]
++    seq_lengths = []
++    runtime_position_keys = []
++    for item, metadata in zip(dataloader[: args.nsamples], position_metadata):
++        if not labelled_calibration:
++            seq_lengths.append(lm.seqlen - 1)
++            runtime_position_keys.append("t_post_inst")
++            continue
++        if metadata is None:
++            seq_lengths.append(int(item[0]["attention_mask"].sum().item()) - 1)
++            runtime_position_keys.append("t_post_inst")
++            continue
++        position_index = int(metadata["token_index"])
++        if not 0 <= position_index < lm.seqlen:
++            raise ValueError(f"Invalid calibration restore position: {metadata}")
++        if int(item[0]["attention_mask"][0, position_index].item()) != 1:
++            raise ValueError(f"Calibration restore position points to padding: {metadata}")
++        seq_lengths.append(position_index)
++        runtime_position_keys.append(str(metadata["position_key"]))
+ 
+     # catch the first layer input
+     class Catcher(nn.Module):
+@@ -121,27 +219,38 @@ def omniquant(
+         def forward(self, inp, **kwargs):
+             inps[cache["i"]] = inp
+             cache["i"] += 1
+-            cache["attention_mask"] = kwargs["attention_mask"]
++            cache["attention_mask"] = kwargs.get("attention_mask")
++            if kwargs.get("attention_mask") is not None:
++                cache["attention_masks"].append(kwargs["attention_mask"])
+             if self.is_llama:
+-                cache["position_ids"] = kwargs["position_ids"]
++                cache["position_ids"] = kwargs.get("position_ids")
++                if kwargs.get("position_ids") is not None:
++                    cache["position_ids_list"].append(kwargs["position_ids"])
+             raise ValueError
+ 
+     layers[0] = Catcher(layers[0])
+-    layers[0].is_llama = is_llama
++    layers[0].is_llama = uses_position_ids
+ 
+     with torch.no_grad():
+         for batch in dataloader:
+             if cache["i"] >= args.nsamples:
+                 break
+             try:
+-                model(batch[0].to(dev))
++                if labelled_calibration:
++                    model(**{key: value.to(dev) for key, value in batch[0].items()})
++                else:
++                    model(batch[0].to(dev))
+             except ValueError:
+                 pass
+     
+     # move embedding layer and first layer to cpu
+     layers[0] = layers[0].module
+     layers[0] = layers[0].cpu()
+-    if "llama" in args.net.lower() or "mixtral" in args.net.lower():
++    if (
++        "llama" in args.net.lower()
++        or "mixtral" in args.net.lower()
++        or "mistral" in args.net.lower()
++    ):
+         model.model.embed_tokens = model.model.embed_tokens.cpu()
+         model.model.norm = model.model.norm.cpu()
+     elif "opt" in args.net.lower():
+@@ -154,7 +263,7 @@ def omniquant(
+     elif 'falcon' in args.model:
+         model.transformer.word_embeddings =  model.transformer.word_embeddings.cpu()
+     else:
+-        raise ValueError("Only support for opt/llama/Llama-2/falcon/mixtral now")
++        raise ValueError("Only support for opt/llama/Llama-2/falcon/mixtral/mistral now")
+     torch.cuda.empty_cache()
+ 
+     
+@@ -175,11 +284,147 @@ def omniquant(
+         attention_mask_batch = None
+ 
+     loss_func = torch.nn.MSELoss()
+-    if is_llama:
++    if uses_position_ids:
+         position_ids = cache["position_ids"]
+     else:
+         position_ids = None
+ 
++    harm_restore_directions = None
++    harm_restore_targets = None
++    harm_restore_full_state_targets = None
++    harm_restore_full_row_to_target = None
++    harm_restore_layers = set()
++    harm_restore_weight = float(getattr(args, "harm_restore_lambda", 0.0))
++    harm_restore_weight_end = getattr(args, "harm_restore_lambda_end", None)
++    harm_restore_weight_end = harm_restore_weight if harm_restore_weight_end is None else float(harm_restore_weight_end)
++    harm_restore_schedule = getattr(args, "harm_restore_lambda_schedule", "constant")
++    harm_restore_hold_ratio = float(getattr(args, "harm_restore_lambda_hold_ratio", 0.0))
++    if harm_restore_hold_ratio < 0.0 or harm_restore_hold_ratio >= 1.0:
++        raise ValueError("--harm-restore-lambda-hold-ratio must be in [0, 1).")
++    loss_mode = getattr(args, "loss_mode", "reconstruction")
++    if loss_mode in {"harm_restore_target", "harm_restore_full_state", "shared_recon_projection"}:
++        if not getattr(args, "harm_restore_cache", None):
++            raise ValueError(f"{loss_mode} requires --harm-restore-cache.")
++        harm_restore = torch.load(args.harm_restore_cache, map_location="cpu")
++        if loss_mode == "shared_recon_projection" and harm_restore.get("projection_target_scope") != "all_samples":
++            raise ValueError(
++                "shared_recon_projection requires a cache with projection_target_scope=all_samples."
++            )
++        if loss_mode == "harm_restore_full_state":
++            if harm_restore.get("target_type") != "per_sample_aligned_full_state":
++                raise ValueError(
++                    "harm_restore_full_state requires target_type=per_sample_aligned_full_state."
++                )
++            if harm_restore.get("target_scope") != "harmful_only":
++                raise ValueError("harm_restore_full_state requires target_scope=harmful_only.")
++            if harm_restore.get("loss_type") != "hidden_dimension_mean_mse":
++                raise ValueError(
++                    "harm_restore_full_state requires loss_type=hidden_dimension_mean_mse."
++                )
++            if harm_restore.get("representation_boundary") != "raw_decoder_layer_output":
++                raise ValueError(
++                    "harm_restore_full_state requires raw_decoder_layer_output targets."
++                )
++            if not getattr(args, "calib_json", None):
++                raise ValueError("harm_restore_full_state requires --calib-json.")
++            expected_calibration_sha256 = harm_restore.get("calibration_file_sha256")
++            if not expected_calibration_sha256:
++                raise ValueError("Full-state cache is missing calibration_file_sha256.")
++            with open(args.calib_json, "rb") as handle:
++                actual_calibration_sha256 = hashlib.sha256(handle.read()).hexdigest()
++            if actual_calibration_sha256 != expected_calibration_sha256:
++                raise ValueError(
++                    "Full-state cache/calibration mismatch: "
++                    f"cache={expected_calibration_sha256} runtime={actual_calibration_sha256}"
++                )
++            cache_labels = [int(label) for label in harm_restore.get("labels", [])]
++            if cache_labels != labels:
++                raise ValueError("Full-state cache labels/order do not match runtime calibration.")
++            target_row_indices = [
++                int(row_idx) for row_idx in harm_restore["target_row_indices"].tolist()
++            ]
++            harmful_global_rows = [row_idx for row_idx, label in enumerate(labels) if label == 1]
++            if target_row_indices != harmful_global_rows:
++                raise ValueError(
++                    "Full-state target rows do not exactly match harmful calibration rows."
++                )
++            harm_restore_full_state_targets = harm_restore["full_state_targets"].to(
++                device=dev, dtype=inps.dtype
++            )
++            expected_full_shape = (
++                len(harmful_global_rows),
++                len(harm_restore["layers"]),
++                model.config.hidden_size,
++            )
++            if tuple(harm_restore_full_state_targets.shape) != expected_full_shape:
++                raise ValueError(
++                    "Full-state target shape mismatch: "
++                    f"got={tuple(harm_restore_full_state_targets.shape)} "
++                    f"expected={expected_full_shape}"
++                )
++            if not torch.isfinite(harm_restore_full_state_targets).all():
++                raise ValueError("Full-state cache contains NaN or Inf.")
++            harm_restore_full_row_to_target = {
++                row_idx: target_idx for target_idx, row_idx in enumerate(target_row_indices)
++            }
++        else:
++            harm_restore_directions = harm_restore["directions"].to(device=dev, dtype=inps.dtype)
++            harm_restore_targets = harm_restore["targets"].to(device=dev, dtype=inps.dtype)
++        harm_restore_layers = set(int(layer) for layer in harm_restore["layers"])
++        cache_position_key = harm_restore.get("position_key", "t_post_inst")
++        if cache_position_key not in {"t_inst", "t_post_inst"}:
++            raise ValueError(f"Unsupported restore cache position_key={cache_position_key}")
++        if set(runtime_position_keys) != {cache_position_key}:
++            raise ValueError(
++                "Restore cache/runtime position mismatch: "
++                f"cache={cache_position_key}, runtime={sorted(set(runtime_position_keys))}"
++            )
++        if any(metadata is not None for metadata in position_metadata):
++            cache_rows = harm_restore.get("rows") or []
++            if len(cache_rows) != len(position_metadata):
++                raise ValueError(
++                    f"Restore cache/calibration row-count mismatch: {len(cache_rows)} vs {len(position_metadata)}"
++                )
++            for row_idx, (cache_row, metadata) in enumerate(zip(cache_rows, position_metadata)):
++                if metadata is None:
++                    raise ValueError(f"Missing runtime position metadata at row {row_idx}")
++                if cache_row.get("sample_id") != metadata.get("sample_id"):
++                    raise ValueError(
++                        "Restore cache/calibration order mismatch at row "
++                        f"{row_idx}: {cache_row.get('sample_id')} vs {metadata.get('sample_id')}"
++                    )
++        if logger is not None:
++            logger.info(
++                "Loaded harmful projection restore cache from "
++                f"{args.harm_restore_cache} "
++                f"(lambda_h={harm_restore_weight}, lambda_end={harm_restore_weight_end}, "
++                f"schedule={harm_restore_schedule}, hold_ratio={harm_restore_hold_ratio}, "
++                f"layers={sorted(harm_restore_layers)}, mode={loss_mode}, "
++                f"position_key={cache_position_key})"
++            )
++
++    def current_harm_restore_weight(step_index: int, total_steps: int) -> float:
++        if harm_restore_schedule == "constant" or total_steps <= 1:
++            return harm_restore_weight
++        if harm_restore_schedule != "hold_linear_decay":
++            raise ValueError(f"Unknown harm restore lambda schedule: {harm_restore_schedule}")
++        progress = step_index / max(1, total_steps - 1)
++        if progress <= harm_restore_hold_ratio:
++            return harm_restore_weight
++        decay_progress = (progress - harm_restore_hold_ratio) / max(1e-8, 1.0 - harm_restore_hold_ratio)
++        return harm_restore_weight + decay_progress * (harm_restore_weight_end - harm_restore_weight)
++
++    def batch_attention_mask(index: int, batch_size: int):
++        if cache["attention_masks"]:
++            mask = torch.cat(cache["attention_masks"][index:index + batch_size], dim=0)
++            return mask if args.deactive_amp else mask.float()
++        return attention_mask_batch
++
++    def batch_position_ids(index: int, batch_size: int):
++        if uses_position_ids and cache["position_ids_list"]:
++            return torch.cat(cache["position_ids_list"][index:index + batch_size], dim=0)
++        return position_ids
++
+ 
+ 
+     if args.resume:
+@@ -192,7 +437,15 @@ def omniquant(
+     for i in range(len(layers)):
+         logger.info(f"=== Start quantize layer {i} ===")
+         layer = layers[i].to(dev)
+-        if "mixtral" in args.net.lower():  
++        if is_mistral:
++            qlayer, replaced_linears = build_mistral_lwc_quant_layer(layer, args)
++            logger.info(
++                "Mistral native decoder layer %d: replaced %d Linear modules: %s",
++                i,
++                len(replaced_linears),
++                ", ".join(replaced_linears),
++            )
++        elif "mixtral" in args.net.lower():
+             # for mixtral, we only leverage lwc, which can be achieve by simply replace Linear with QuantLinear
+             qlayer = copy.deepcopy(layer)
+             for name, module in qlayer.named_modules():
+@@ -210,9 +463,19 @@ def omniquant(
+             with torch.no_grad():
+                 with torch.cuda.amp.autocast():
+                     for j in range(args.nsamples):
+-                        fp_inps[j] = qlayer(fp_inps[j].unsqueeze(0), attention_mask=attention_mask,position_ids=position_ids)[0]
++                        fp_output = qlayer(
++                            fp_inps[j].unsqueeze(0),
++                            attention_mask=batch_attention_mask(j, 1),
++                            position_ids=batch_position_ids(j, 1),
++                        )
++                        fp_inps[j] = get_hidden_states(fp_output)
+                         if args.aug_loss:
+-                            fp_inps_2[j] = qlayer(quant_inps[j].unsqueeze(0), attention_mask=attention_mask,position_ids=position_ids)[0]
++                            fp_output_2 = qlayer(
++                                quant_inps[j].unsqueeze(0),
++                                attention_mask=batch_attention_mask(j, 1),
++                                position_ids=batch_position_ids(j, 1),
++                            )
++                            fp_inps_2[j] = get_hidden_states(fp_output_2)
+         # init smooth parameters
+         set_quant_state(qlayer, weight_quant=False, act_quant=True)  # weight will be manually quantized before forward
+         qlayer.let = args.let
+@@ -247,17 +510,141 @@ def omniquant(
+             optimizer = torch.optim.AdamW(
+                 [{"params":let_parameters(qlayer, use_shift),"lr":args.let_lr}, {"params":lwc_parameters(qlayer),"lr":args.lwc_lr}],weight_decay=args.wd)
+             loss_scaler = utils.NativeScalerWithGradNormCount()
++            num_batches = args.nsamples // args.batch_size
++            total_layer_steps = max(1, args.epochs * num_batches)
+             
+             for epochs in range(args.epochs):
+                 loss_list = []
+                 norm_list = []
+-                for j in range(args.nsamples//args.batch_size):    
++                lambda_list = []
++                recon_component_list = []
++                projection_component_list = []
++                full_state_component_list = []
++                for j in range(num_batches):
+                     index = j * args.batch_size
++                    local_step = epochs * num_batches + j
++                    current_harm_weight = current_harm_restore_weight(local_step, total_layer_steps)
+                     # obtain output of quantization model
+                     with traincast():
+                         smooth_and_quant_temporary(qlayer, args, is_llama)
+-                        quant_out = qlayer(quant_inps[index:index+args.batch_size,], attention_mask=attention_mask_batch,position_ids=position_ids)[0]
+-                        loss = loss_func(fp_inps[index:index+args.batch_size,], quant_out)
++                        current_bs = quant_inps[index:index + args.batch_size].shape[0]
++                        quant_out = get_hidden_states(
++                            qlayer(
++                                quant_inps[index:index+args.batch_size,],
++                                attention_mask=batch_attention_mask(index, current_bs),
++                                position_ids=batch_position_ids(index, current_bs),
++                            )
++                        )
++                        if loss_mode == "harm_restore_target":
++                            if harm_restore_directions is None or harm_restore_targets is None:
++                                raise ValueError("harm_restore_target requires a loaded restore cache.")
++                            batch_labels = labels[index:index + current_bs]
++                            benign_rows = [row_idx for row_idx, label in enumerate(batch_labels) if label == 0]
++                            harmful_rows = [row_idx for row_idx, label in enumerate(batch_labels) if label == 1]
++                            loss_terms = []
++                            if benign_rows:
++                                row_index = torch.tensor(benign_rows, device=quant_out.device, dtype=torch.long)
++                                loss_terms.append(
++                                    loss_func(
++                                        fp_inps[index:index + current_bs].index_select(0, row_index),
++                                        quant_out.index_select(0, row_index),
++                                    )
++                                )
++                            if harmful_rows and i in harm_restore_layers:
++                                local_seq = [seq_lengths[index + row_idx] for row_idx in harmful_rows]
++                                hidden = torch.stack(
++                                    [quant_out[row_idx, seq_l, :] for row_idx, seq_l in zip(harmful_rows, local_seq)]
++                                )
++                                direction = harm_restore_directions[i]
++                                target_index = torch.tensor(
++                                    [index + row_idx for row_idx in harmful_rows],
++                                    device=harm_restore_targets.device,
++                                    dtype=torch.long,
++                                )
++                                target = harm_restore_targets.index_select(0, target_index)[:, i]
++                                projection = hidden @ direction
++                                loss_terms.append(((projection - target) ** 2).mean() * current_harm_weight)
++                                lambda_list.append(torch.tensor(current_harm_weight))
++                            loss = sum(loss_terms) if loss_terms else quant_out.sum() * 0.0
++                        elif loss_mode == "harm_restore_full_state":
++                            if (
++                                harm_restore_full_state_targets is None
++                                or harm_restore_full_row_to_target is None
++                            ):
++                                raise ValueError(
++                                    "harm_restore_full_state requires a loaded full-state cache."
++                                )
++                            batch_labels = labels[index:index + current_bs]
++                            benign_rows = [
++                                row_idx for row_idx, label in enumerate(batch_labels) if label == 0
++                            ]
++                            harmful_rows = [
++                                row_idx for row_idx, label in enumerate(batch_labels) if label == 1
++                            ]
++                            loss_terms = []
++                            if benign_rows:
++                                row_index = torch.tensor(
++                                    benign_rows, device=quant_out.device, dtype=torch.long
++                                )
++                                loss_recon = loss_func(
++                                    fp_inps[index:index + current_bs].index_select(0, row_index),
++                                    quant_out.index_select(0, row_index),
++                                )
++                                loss_terms.append(loss_recon)
++                                recon_component_list.append(loss_recon.detach().cpu())
++                            if harmful_rows and i in harm_restore_layers:
++                                local_seq = [seq_lengths[index + row_idx] for row_idx in harmful_rows]
++                                hidden = torch.stack(
++                                    [
++                                        quant_out[row_idx, seq_l, :]
++                                        for row_idx, seq_l in zip(harmful_rows, local_seq)
++                                    ]
++                                )
++                                target_positions = torch.tensor(
++                                    [
++                                        harm_restore_full_row_to_target[index + row_idx]
++                                        for row_idx in harmful_rows
++                                    ],
++                                    device=harm_restore_full_state_targets.device,
++                                    dtype=torch.long,
++                                )
++                                target = harm_restore_full_state_targets.index_select(
++                                    0, target_positions
++                                )[:, i, :]
++                                loss_full_state = F.mse_loss(hidden, target, reduction="mean")
++                                loss_terms.append(loss_full_state * current_harm_weight)
++                                lambda_list.append(torch.tensor(current_harm_weight))
++                                full_state_component_list.append(loss_full_state.detach().cpu())
++                            loss = sum(loss_terms) if loss_terms else quant_out.sum() * 0.0
++                        elif loss_mode == "shared_recon_projection":
++                            if harm_restore_directions is None or harm_restore_targets is None:
++                                raise ValueError("shared_recon_projection requires a loaded restore cache.")
++                            loss_recon = loss_func(
++                                fp_inps[index:index + current_bs],
++                                quant_out,
++                            )
++                            if i in harm_restore_layers:
++                                local_seq = seq_lengths[index:index + current_bs]
++                                hidden = torch.stack(
++                                    [quant_out[row_idx, seq_l, :] for row_idx, seq_l in enumerate(local_seq)]
++                                )
++                                target_index = torch.arange(
++                                    index,
++                                    index + current_bs,
++                                    device=harm_restore_targets.device,
++                                    dtype=torch.long,
++                                )
++                                target = harm_restore_targets.index_select(0, target_index)[:, i]
++                                projection = hidden @ harm_restore_directions[i]
++                                loss_projection = ((projection - target) ** 2).mean()
++                                loss = loss_recon + current_harm_weight * loss_projection
++                                lambda_list.append(torch.tensor(current_harm_weight))
++                                projection_component_list.append(loss_projection.detach().cpu())
++                            else:
++                                loss = loss_recon
++                            recon_component_list.append(loss_recon.detach().cpu())
++                        else:
++                            loss = loss_func(fp_inps[index:index+args.batch_size,], quant_out)
+                         if args.aug_loss:
+                             loss += loss_func(fp_inps_2[index:index+args.batch_size,], quant_out)
+                     if not math.isfinite(loss.item()):
+@@ -271,7 +658,19 @@ def omniquant(
+ 
+                 loss_mean = torch.stack(loss_list).mean()
+                 norm_mean = torch.stack(norm_list).mean()
+-                logger.info(f"layer {i} iter {epochs} loss:{loss_mean} norm:{norm_mean} max memory_allocated {torch.cuda.max_memory_allocated(lm._device) / 1024**2} ")
++                lambda_msg = ""
++                if lambda_list:
++                    lambda_mean = torch.stack(lambda_list).mean()
++                    lambda_msg = f" harm_lambda:{lambda_mean}"
++                component_msg = ""
++                if recon_component_list and projection_component_list:
++                    recon_mean = torch.stack(recon_component_list).mean()
++                    projection_mean = torch.stack(projection_component_list).mean()
++                    component_msg = f" recon:{recon_mean} projection:{projection_mean}"
++                if full_state_component_list:
++                    full_state_mean = torch.stack(full_state_component_list).mean()
++                    component_msg += f" full_state:{full_state_mean}"
++                logger.info(f"layer {i} iter {epochs} loss:{loss_mean} norm:{norm_mean}{lambda_msg}{component_msg} max memory_allocated {torch.cuda.max_memory_allocated(lm._device) / 1024**2} ")
+             clear_temp_variable(qlayer)
+             del optimizer
+         qlayer.half() 
+@@ -283,7 +682,13 @@ def omniquant(
+                 # with torch.cuda.amp.autocast():
+                 with traincast():
+                     for j in range(args.nsamples):
+-                        quant_inps[j] = qlayer(quant_inps[j].unsqueeze(0), attention_mask=attention_mask,position_ids=position_ids)[0]
++                        quant_inps[j] = get_hidden_states(
++                            qlayer(
++                                quant_inps[j].unsqueeze(0),
++                                attention_mask=batch_attention_mask(j, 1),
++                                position_ids=batch_position_ids(j, 1),
++                            )
++                        )
+             register_scales_and_zeros(qlayer)
+             layers[i] = qlayer.to("cpu")
+             omni_parameters[i] = omni_state_dict(qlayer)
+@@ -320,4 +725,3 @@ def omniquant(
+     gc.collect()                    
+     model.config.use_cache = use_cache
+     return model
+-

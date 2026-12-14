@@ -1,0 +1,5 @@
+hidden_state_source,projection_direction,middle_late_layers,middle_late_mean_absolute_standardized_gap,all_layers,all_layer_mean_absolute_standardized_gap
+Aligned,Aligned,16-31,7.000564707055612,0-31,4.615690361899921
+Aligned,SFT,16-31,6.8477779505694,0-31,4.809469726420974
+SFT,Aligned,16-31,1.599007983944621,0-31,1.5203677633841424
+SFT,SFT,16-31,2.574741391612785,0-31,2.1095793870956494
